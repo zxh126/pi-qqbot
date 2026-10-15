@@ -1,0 +1,295 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { loadConfig, QQBotConfig } from "./config";
+import {
+  REST_BASE_PROD,
+  REST_BASE_SANDBOX,
+  INTENT_GROUP_AND_C2C,
+  PASSIVE_WINDOW_MS,
+  APPROVAL_TIMEOUT_MS,
+  LOCK_PATH,
+} from "./constants";
+import { log } from "./logger";
+import { tryAcquireLock, startLockRetry } from "./lock";
+import { AuthManager } from "./qq/auth";
+import { QQApi } from "./qq/api";
+import { createGatewayUrlFetcher, QQGateway, QQMessage } from "./qq/gateway";
+import { Approver } from "./approver";
+import { ReplyBuffer } from "./stream-buffer";
+import { splitText } from "./util/chunk";
+
+interface State {
+  cfg: QQBotConfig | null;
+  api: QQApi | null;
+  approver: Approver;
+  gateway: QQGateway | null;
+  currentOpenid: string | null;
+  replyBuffer: ReplyBuffer;
+  releaseLock: (() => Promise<void>) | null;
+  stopRetry: (() => void) | null;
+  passiveRefs: Map<string, { msgId: string; receivedAt: number }>;
+  busy: boolean;
+}
+
+export default function (pi: ExtensionAPI) {
+  const state: State = {
+    cfg: null,
+    api: null,
+    approver: new Approver(APPROVAL_TIMEOUT_MS),
+    gateway: null,
+    currentOpenid: null,
+    replyBuffer: new ReplyBuffer(),
+    releaseLock: null,
+    stopRetry: null,
+    passiveRefs: new Map(),
+    busy: false,
+  };
+
+  // ---- 事件：累积 assistant 文本 ----
+  pi.on("message_update", (event) => {
+    const ev = event.assistantMessageEvent as any;
+    if (ev?.type === "text_delta") {
+      state.replyBuffer.append(ev.delta ?? ev.text ?? "");
+    }
+  });
+
+  // ---- 事件：run 结束，发回复 ----
+  pi.on("agent_settled", async () => {
+    const text = state.replyBuffer.take();
+    const openid = state.currentOpenid;
+    state.currentOpenid = null;
+    state.busy = false;
+    if (!text || !openid || !state.api) return;
+    log("[reply] agent_settled，回复 openid=", openid, "text=", text.slice(0, 80));
+    for (const chunk of splitText(text)) {
+      await state.api.sendC2C(openid, chunk).catch((e) => log("[reply] 发送失败:", String(e)));
+    }
+  });
+
+  // ---- 事件：tool_call 审批 ----
+  pi.on("tool_call", async (event) => {
+    const openid = state.currentOpenid;
+    if (!openid || !state.api || !state.cfg) return; // 无 QQ 上下文，放行
+    const ev = event as any;
+    const toolName: string = ev.toolName ?? "tool";
+    const cfg = state.cfg;
+
+    // 判断是否需要审批：配置的 tools 列表 + destructiveHint 兑底
+    const allTools = (pi.getAllTools() ?? []) as any[];
+    const toolMeta = allTools.find((t) => t.name === toolName);
+    const destructive = toolMeta?.annotations?.destructiveHint === true;
+    const needsApproval = cfg.approve.tools.includes(toolName) || destructive;
+    if (!needsApproval) return; // 放行
+
+    // 会话内已记住的决策
+    const remembered = cfg.approve.remember ? state.approver.isRemembered(toolName) : undefined;
+    if (remembered === "allow") return; // 已记住放行
+    if (remembered === "block") return { block: true, reason: `QQ 用户已拒绝 ${toolName}` };
+    if (remembered === "terminate") return { block: true, terminate: true, reason: "已停止" };
+
+    const summary = summarizeTool(ev);
+    log("[approve] 工具需要审批:", summary);
+    const { seq, done } = state.approver.register(summary, () => {
+      // 超时通知
+      state.api?.sendC2C(openid, `审批 #${seq} 已超时，已自动拒绝。`).catch(() => {});
+    });
+    await state.api.sendC2C(openid, state.approver.render(seq)).catch(() => {});
+    const decision = await done;
+
+    if (decision === "allow") {
+      if (cfg.approve.remember) state.approver.remember(toolName, "allow");
+      log("[approve] 用户批准 #", seq);
+      return;
+    }
+    if (decision === "terminate") {
+      log("[approve] 用户停止");
+      return { block: true, terminate: true, reason: "QQ 用户停止" };
+    }
+    // block
+    if (cfg.approve.remember) state.approver.remember(toolName, "block");
+    log("[approve] 用户拒绝 #", seq);
+    return { block: true, reason: `QQ 用户拒绝了 ${summary}` };
+  });
+
+  // ---- 事件：session_start 抢锁 + 启动网关 ----
+  pi.on("session_start", async () => {
+    const cfg = loadConfig();
+    if (!cfg) {
+      log("[setup] 缺少 QQ_BOT_APPID/QQ_BOT_APPSECRET 或配置，插件未启用");
+      return;
+    }
+    state.cfg = cfg;
+    log("[setup] 配置已加载 sandbox=", cfg.sandbox);
+
+    const restBase = cfg.sandbox ? REST_BASE_SANDBOX : REST_BASE_PROD;
+    const auth = new AuthManager(cfg.appId, cfg.appSecret);
+    const api = new QQApi({ restBase, getToken: () => auth.getToken() });
+    state.api = api;
+
+    const startGateway = () => {
+      const gateway = new QQGateway({
+        getGatewayUrl: createGatewayUrlFetcher(restBase, () => auth.getToken()),
+        getToken: () => auth.getToken(),
+        intents: INTENT_GROUP_AND_C2C,
+        connected: () => {},
+        disconnected: () => {},
+        message: (msg) => handleMessage(pi, state, api, cfg, msg),
+      });
+      state.gateway = gateway;
+      log("[lock] 启动 QQ 网关");
+      gateway.start();
+    };
+
+    // 单实例锁：只有抢到锁的实例连接 QQ
+    const lockPath = LOCK_PATH(cfg.appId);
+    const release = await tryAcquireLock(lockPath);
+    if (release) {
+      state.releaseLock = release;
+      log("[lock] 抢锁成功，本实例为 QQ bot 宿主");
+      startGateway();
+    } else {
+      log("[lock] 锁被占用，本实例进入待命");
+      state.stopRetry = startLockRetry(lockPath, (r) => {
+        state.releaseLock = r;
+        log("[lock] 抢锁成功，接管 QQ bot");
+        startGateway();
+      });
+    }
+  });
+
+  // ---- 事件：session_shutdown 清理 ----
+  pi.on("session_shutdown", async () => {
+    log("[shutdown] 清理资源");
+    if (state.stopRetry) state.stopRetry();
+    state.gateway?.stop();
+    if (state.releaseLock) {
+      try {
+        await state.releaseLock();
+      } catch {
+        /* ignore */
+      }
+    }
+    state.releaseLock = null;
+    state.gateway = null;
+    state.api = null;
+  });
+}
+
+// ---- QQ 消息处理 ----
+async function handleMessage(
+  pi: ExtensionAPI,
+  state: State,
+  api: QQApi,
+  cfg: QQBotConfig,
+  msg: QQMessage,
+) {
+  try {
+    log("[msg] 收到消息 openid=", msg.openid, "content=", msg.content.slice(0, 100));
+    if (cfg.allowlist.length > 0 && !cfg.allowlist.includes(msg.openid)) {
+      log("[msg] 被 allowlist 拦截");
+      return;
+    }
+    state.passiveRefs.set(msg.openid, { msgId: msg.msgId, receivedAt: Date.now() });
+
+    // 远程审批回复优先
+    const parsed = state.approver.parseReply(msg.content.trim());
+    if (parsed) {
+      if (parsed.decision === "terminate") {
+        const n = state.approver.terminateAll();
+        await replyTo(api, state, msg.openid, `已终止 ${n} 个待审批请求`);
+        return;
+      }
+      const ok = state.approver.confirm(parsed.seq!, parsed.decision);
+      await replyTo(
+        api,
+        state,
+        msg.openid,
+        ok ? (parsed.decision === "allow" ? `已批准 #${parsed.seq}` : `已拒绝 #${parsed.seq}`) : `#${parsed.seq} 不存在或已超时`,
+      );
+      return;
+    }
+
+    // 内置指令
+    const cmd = parseCommand(msg.content);
+    if (cmd === "help") {
+      await replyTo(
+        api,
+        state,
+        msg.openid,
+        ["pi-qqbot 指令:", "/new — 开新会话", "/status — 查看状态", "/help — 帮助", "其余文本交给 pi 处理。"].join("\n"),
+      );
+      return;
+    }
+    if (cmd === "status") {
+      await replyTo(api, state, msg.openid, `状态: ${state.busy ? "处理中" : "空闲"}`);
+      return;
+    }
+    if (cmd === "new") {
+      state.replyBuffer.reset();
+      state.approver.reset();
+      await replyTo(api, state, msg.openid, "已重置，下一条消息开启新对话。");
+      return;
+    }
+
+    // 忙检查：单会话串行处理
+    if (state.busy) {
+      await replyTo(api, state, msg.openid, "上一条消息还在处理中，请稍候…");
+      return;
+    }
+
+    // ack
+    await replyTo(api, state, msg.openid, "收到，正在处理");
+
+    state.currentOpenid = msg.openid;
+    state.busy = true;
+    state.replyBuffer.reset();
+
+    // 交给 pi 处理
+    pi.sendUserMessage(msg.content, { deliverAs: "followUp" });
+    log("[msg] 已送入 pi:", msg.content.slice(0, 60));
+  } catch (e) {
+    log("[msg] 处理失败:", String(e));
+    await replyTo(api, state, msg.openid, `处理失败: ${String(e).slice(0, 200)}`).catch(() => {});
+  }
+}
+
+async function replyTo(
+  api: QQApi,
+  state: State,
+  openid: string,
+  text: string,
+  format: "text" | "markdown" = "text",
+) {
+  const ref = state.passiveRefs.get(openid);
+  for (const chunk of splitText(text)) {
+    const usePassive = !!ref && Date.now() - ref.receivedAt < PASSIVE_WINDOW_MS;
+    try {
+      await api.sendC2C(openid, chunk, usePassive ? { msgId: ref.msgId, format } : { format });
+      log("[reply] 已发送 (passive=", usePassive, "):", chunk.slice(0, 50));
+    } catch (e) {
+      log("[reply] 发送失败:", String(e));
+    }
+  }
+}
+
+function parseCommand(text: string): "new" | "status" | "help" | null {
+  const m = /^\/(new|status|help)\s*$/i.exec(text.trim());
+  return m ? (m[1].toLowerCase() as "new" | "status" | "help") : null;
+}
+
+/** 从 tool_call 事件提取可读摘要，让用户在 QQ 里看清要执行什么 */
+function summarizeTool(event: any): string {
+  const input = event.input ?? {};
+  switch (event.toolName) {
+    case "bash":
+    case "powershell":
+      return `${event.toolName}: ${String(input.command ?? "").slice(0, 200)}`;
+    case "write":
+    case "edit":
+    case "read":
+      return `${event.toolName}: ${String(input.path ?? input.file ?? input.filePath ?? "").slice(0, 200)}`;
+    case "grep":
+      return `${event.toolName}: ${String(input.pattern ?? "").slice(0, 200)}`;
+    default:
+      return `${event.toolName}: ${JSON.stringify(input).slice(0, 200)}`;
+  }
+}

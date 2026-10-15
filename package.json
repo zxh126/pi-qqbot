@@ -1,0 +1,17 @@
+{
+  "name": "pi-qqbot",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "把 Pi coding agent 接入 QQ 单聊的桥接插件（单会话版）",
+  "keywords": ["pi-package", "qq", "bot"],
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "dependencies": {
+    "ws": "^8.18.0",
+    "proper-lockfile": "^4.1.2"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
