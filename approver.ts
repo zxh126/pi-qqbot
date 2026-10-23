@@ -29,7 +29,7 @@ const RE_ALWAYS =
 /** 「取消自动同意」类表达（含「以后都不同意」） */
 const RE_REVOKE =
   /(取消|关闭|结束|停止)\s*自动同意|^恢复审批$|(以后|之后|今后|都|全部)\s*不(同意|允许|批准|放行)/;
-/** 「停止」终止本轮 */
+/** 「停止」终止本轮（index.ts 里同时会 abort 当前 run） */
 const RE_TERMINATE = /^停止$/;
 /** 带或不带编号的批准/拒绝 */
 const RE_DECIDE = /^(同意|批准|放行|允许|allow|拒绝|驳回|deny)\s*(\d+)?$/i;
@@ -80,7 +80,7 @@ export class Approver {
     const item = this.pending.get(seq);
     return [
       `[审批 #${seq}] ${item?.summary ?? ""}`,
-      `回复「同意 ${seq}」批准，「拒绝 ${seq}」拒绝，「停止」终止本轮。`,
+      `回复「同意 ${seq}」批准，「拒绝 ${seq}」拒绝，「停止」（/cancel）中断本轮任务。`,
       `要本会话内全部放行，回复「以后都同意」（可用「取消自动同意」关闭）。`,
     ].join("\n");
   }

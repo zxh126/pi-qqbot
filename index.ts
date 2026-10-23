@@ -1,4 +1,4 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { loadConfig, QQBotConfig } from "./config";
 import {
   REST_BASE_PROD,
@@ -28,6 +28,10 @@ interface State {
   stopRetry: (() => void) | null;
   passiveRefs: Map<string, { msgId: string; receivedAt: number }>;
   busy: boolean;
+  /** 当前 run 的上下文（用来 abort）；run 结束或取消后清空 */
+  ctx: ExtensionContext | null;
+  /** 本轮已被用户取消：settle 时丢弃半截回复 */
+  cancelled: boolean;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -42,7 +46,15 @@ export default function (pi: ExtensionAPI) {
     stopRetry: null,
     passiveRefs: new Map(),
     busy: false,
+    ctx: null,
+    cancelled: false,
   };
+
+  // ---- 事件：run 开始，记住 ctx（取消指令要调用 ctx.abort()）----
+  pi.on("agent_start", (_event, ctx) => {
+    state.ctx = ctx;
+    state.cancelled = false;
+  });
 
   // ---- 事件：累积 assistant 文本 ----
   pi.on("message_update", (event) => {
@@ -54,10 +66,17 @@ export default function (pi: ExtensionAPI) {
 
   // ---- 事件：run 结束，发回复 ----
   pi.on("agent_settled", async () => {
+    const cancelled = state.cancelled;
     const text = state.replyBuffer.take();
     const openid = state.currentOpenid;
     state.currentOpenid = null;
     state.busy = false;
+    state.ctx = null;
+    state.cancelled = false;
+    if (cancelled) {
+      log("[reply] 本轮已被取消，丢弃半截回复（长度", text.length, "）");
+      return;
+    }
     if (!text || !openid || !state.api) return;
     log("[reply] agent_settled，回复 openid=", openid, "text=", text.slice(0, 80));
     for (const chunk of splitText(text)) {
@@ -187,8 +206,62 @@ export default function (pi: ExtensionAPI) {
   });
 }
 
+/** 取消/停止这类「打断当前任务」的表达 */
+const RE_CANCEL =
+  /^(\/cancel|\/stop|\/abort|取消|停止|中止|终止|算了|cancel|stop|abort)$/i;
+
+function isCancelIntent(text: string): boolean {
+  return RE_CANCEL.test(text.trim());
+}
+
+/**
+ * 用户发来取消指令：终止待审批、abort 当前 run、丢弃半截回复，然后回执。
+ * （「取消自动同意」/「关闭自动同意」不属于取消指令，仍走审批分支。）
+ */
+async function handleCancel(
+  state: State,
+  api: QQApi,
+  openid: string,
+): Promise<void> {
+  const terminated = state.approver.terminateAll();
+  const running = state.busy || Boolean(state.ctx?.signal);
+
+  if (!running) {
+    await replyTo(
+      api,
+      state,
+      openid,
+      terminated > 0
+        ? `已终止 ${terminated} 个待审批请求，当前没有正在运行的任务。`
+        : "当前没有正在运行的任务。",
+    );
+    return;
+  }
+
+  state.cancelled = true;
+  state.busy = false;
+  state.replyBuffer.reset();
+  state.currentOpenid = null; // 被中止的 run 不再往 QQ 发半截回复
+  const ctx = state.ctx;
+  state.ctx = null;
+  try {
+    ctx?.abort();
+    log("[cancel] 已请求中止当前 run，终止待审批", terminated, "个");
+  } catch (e) {
+    log("[cancel] abort 失败:", String(e));
+  }
+  await replyTo(
+    api,
+    state,
+    openid,
+    terminated > 0
+      ? `已取消当前任务，并终止了 ${terminated} 个待审批请求。可以发送新消息继续。`
+      : "已取消当前任务。可以发送新消息继续。",
+  );
+}
+
 // ---- QQ 消息处理 ----
-async function handleMessage(
+export async function handleMessage(
   pi: ExtensionAPI,
   state: State,
   api: QQApi,
@@ -202,6 +275,12 @@ async function handleMessage(
       return;
     }
     state.passiveRefs.set(msg.openid, { msgId: msg.msgId, receivedAt: Date.now() });
+
+    // 取消指令优先于审批解析：「取消」不该被当成审批动作
+    if (isCancelIntent(msg.content)) {
+      await handleCancel(state, api, msg.openid);
+      return;
+    }
 
     // 远程审批回复优先
     const parsed = state.approver.parseReply(msg.content.trim());
@@ -263,7 +342,14 @@ async function handleMessage(
         api,
         state,
         msg.openid,
-        ["pi-qqbot 指令:", "/new — 开新会话", "/status — 查看状态", "/help — 帮助", "其余文本交给 pi 处理。"].join("\n"),
+        [
+          "pi-qqbot 指令:",
+          "/new — 开新会话（清空审批记忆/自动同意）",
+          "/status — 查看状态",
+          "/cancel（或「取消」「停止」）— 中断正在运行的任务",
+          "/help — 帮助",
+          "其余文本交给 pi 处理。",
+        ].join("\n"),
       );
       return;
     }
@@ -273,7 +359,7 @@ async function handleMessage(
         state,
         msg.openid,
         [
-          `状态: ${state.busy ? "处理中" : "空闲"}`,
+          `状态: ${state.busy ? "处理中（发送 /cancel 可中断）" : "空闲"}`,
           `自动同意: ${state.approver.autoAllowed ? "已开启（本会话有效）" : "未开启"}`,
           `待审批: ${state.approver.pendingCount}`,
         ].join("\n"),
@@ -298,6 +384,7 @@ async function handleMessage(
 
     state.currentOpenid = msg.openid;
     state.busy = true;
+    state.cancelled = false;
     state.replyBuffer.reset();
 
     // 交给 pi 处理

@@ -14,7 +14,8 @@ Bridge the **[Pi](https://pi.dev) coding agent** into QQ private (C2C) chats: se
 | **Remote approval** | Before pi runs `bash` / `powershell` / `write` / `edit` — or any tool annotated `destructiveHint` — the bot asks in QQ first. |
 | **Session-scoped "always allow"** | Reply 「以后都同意」 and every approval request in the **current session** is auto-approved, including the one already waiting. |
 | **Single-instance lock** | Only one pi process hosts the QQ gateway; the others stand by and take over automatically when the host exits. |
-| **Built-in commands** | `/new`, `/status`, `/help`. |
+| **Cancel a running task** | Send `/cancel` (or 「取消」/「停止」) and the current run is aborted immediately — the QQ reply, the pending tool calls and the half-written answer are all cleaned up. |
+| **Built-in commands** | `/new`, `/status`, `/cancel`, `/help`. |
 
 ## Install
 
@@ -64,7 +65,24 @@ Start pi, then message the bot in QQ; pi handles it and replies.
 |---|---|
 | `/new` | Reset: clear the reply buffer, approval memory and session-wide auto-approve |
 | `/status` | Show busy/idle state, auto-approve state and pending approval count |
+| `/cancel` | **Interrupt the task that is running right now** (aliases: `/stop`, `/abort`, 「取消」, 「停止」, 「中止」, 「终止」, 「算了」) |
 | `/help` | Show help |
+
+### Cancelling a run
+
+Long tasks started from QQ (installs, builds, a runaway agent loop) can be interrupted without going
+back to the machine:
+
+```
+you: /cancel
+bot: 已取消当前任务，并终止了 1 个待审批请求。可以发送新消息继续。
+```
+
+What it does, in order: terminate every pending approval request, call `ctx.abort()` on the current
+run (the same path as pressing Escape in the TUI), drop the partially streamed answer so it is not
+sent to QQ, clear the busy flag so the next message is accepted immediately, and reply with a
+confirmation. Replies that only *look* like cancelling — 「取消自动同意」, 「恢复审批」 — still go to the
+approval handler, so the auto-approve switch keeps working as before.
 
 Anything else is forwarded to pi as a user message.
 
@@ -82,7 +100,7 @@ Reply vocabulary (approval keywords are Chinese, with English aliases):
 |---|---|
 | Approve one request | `同意 1` / `allow 1` — a bare `同意` / `allow` applies to the oldest pending request |
 | Reject one request | `拒绝 1` / `deny 1` — a bare `拒绝` / `deny` applies to the oldest pending request |
-| Abort the pending requests | `停止` |
+| Abort the pending requests *and* the running task | `停止` / `/cancel` |
 | Allow everything in this session | `以后都同意`, `一直同意`, `全部放行`, `别再问了`, `always allow` |
 | Back to per-request approval | `取消自动同意`, `恢复审批`, `以后都不同意` |
 
