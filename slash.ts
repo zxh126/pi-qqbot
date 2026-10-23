@@ -114,14 +114,21 @@ export const DEFAULT_COMMANDS: CommandConfig = {
 export interface RouteDeps {
 	/** commands pi currently knows about (extension/prompt/skill) */
 	listPiCommands(): readonly { name: string; source?: string }[];
-	/** deliver a pi command through pi's own dispatcher */
-	dispatch(text: string): void;
+	/**
+	 * deliver a pi command through pi's own dispatcher.
+	 * `runsTurn` marks commands that start an agent run (prompt templates, `/skill:name`):
+	 * those are serialized through the bot's queue, everything else runs immediately.
+	 * Returns "queued" when the bot deferred it, "rejected" when the queue was full.
+	 */
+	dispatch(text: string, options?: { runsTurn?: boolean }): DispatchResult;
 	/** answer the QQ user */
 	reply(text: string): Promise<void>;
 	busy: boolean;
 	cfg: CommandConfig;
 	log(message: string, ...rest: unknown[]): void;
 }
+
+export type DispatchResult = "dispatched" | "queued" | "rejected";
 
 export type RouteResult = "dispatched" | "handled" | "text";
 
@@ -139,11 +146,19 @@ export async function routeSlash(deps: RouteDeps, text: string): Promise<RouteRe
 
 	// 1. pi extension commands, prompt templates and skill commands
 	if (deps.cfg.passthrough) {
-		const known = deps.listPiCommands().some((c) => c.name.toLowerCase() === name);
+		const known = deps.listPiCommands().find((c) => c.name.toLowerCase() === name);
 		if (known) {
-			deps.log("[cmd] 派发 pi 扩展命令:", parsed.raw.slice(0, 80));
-			deps.dispatch(parsed.raw);
-			await deps.reply(`已派发 /${name} 给 pi。`);
+			// 提示模板与 /skill: 会开启一轮 agent run，交给队列串行；扩展命令自己管理 LLM 交互
+			const runsTurn = known.source === "prompt" || known.source === "skill";
+			deps.log("[cmd] 派发 pi 命令:", parsed.raw.slice(0, 80), "runsTurn=", runsTurn);
+			const result = deps.dispatch(parsed.raw, { runsTurn });
+			if (result === "queued") {
+				await deps.reply(`已排队 /${name}：当前任务结束后执行（发 /queue 查看队列）。`);
+			} else if (result === "rejected") {
+				await deps.reply(`队列已满，/${name} 没有排上。发 /queue 查看队列，或 /cancel 清空后重发。`);
+			} else {
+				await deps.reply(`已派发 /${name} 给 pi。`);
+			}
 			return "dispatched";
 		}
 	}

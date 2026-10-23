@@ -10,6 +10,10 @@ export const MAX_REPLIES_PER_MSG_ID = 4;
 export const APPROVAL_TIMEOUT_MS = 10 * 60 * 1000;
 export const STREAM_FLUSH_INTERVAL_MS = 1200;
 export const GATEWAY_PATH = "/gateway";
+/** 队列任务派发给 pi 失败（通常是上一轮还没收尾）时的重试间隔 */
+export const DISPATCH_RETRY_MS = 3000;
+/** /cancel 之后等 agent_settled 的宽限时间，超时就强制释放 busy */
+export const CANCEL_SETTLE_GRACE_MS = 8000;
 
 const PI_DIR = path.join(os.homedir(), ".pi", "agent");
 export const CONFIG_PATH = () => path.join(PI_DIR, "pi-qqbot.json");

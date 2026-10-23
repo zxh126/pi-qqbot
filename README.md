@@ -11,12 +11,13 @@ Bridge the **[Pi](https://pi.dev) coding agent** into QQ private (C2C) chats: se
 | Feature | Description |
 |---|---|
 | **Chat-driven agent** | QQ private messages are fed into the current pi session; the assistant's answer is sent back to QQ (long replies are split automatically). |
+| **Message queue** | While a task is running, further QQ messages are **queued** instead of rejected; each one starts automatically as soon as the current run settles. `/cancel` is the exception — it acts immediately and clears the queue. |
 | **Remote approval** | Before pi runs `bash` / `powershell` / `write` / `edit` — or any tool annotated `destructiveHint` — the bot asks in QQ first. |
 | **Session-scoped "always allow"** | Reply 「以后都同意」 and every approval request in the **current session** is auto-approved, including the one already waiting. |
 | **Single-instance lock** | Only one pi process hosts the QQ gateway; the others stand by and take over automatically when the host exits. |
-| **Cancel a running task** | Send `/cancel` (or 「取消」/「停止」) and the current run is aborted immediately — the QQ reply, the pending tool calls and the half-written answer are all cleaned up. |
+| **Cancel a running task** | Send `/cancel` (or 「取消」/「停止」) and the current run is aborted immediately — the QQ reply, the pending tool calls, the half-written answer and the pending queue are all cleaned up. |
 | **Slash-command routing** | QQ messages starting with `/` are routed: pi extension commands, prompt templates and `/skill:name` are dispatched to pi; a set of pi built-ins (`/reload`, `/new`, `/compact`, `/session`, `/name`, `/model`, `/thinking`, `/quit`) is taken over; host-only commands are answered instead of being fed to the model. |
-| **Built-in commands** | `/status`, `/reset`, `/cancel`, `/help`. |
+| **Built-in commands** | `/status`, `/queue`, `/reset`, `/cancel`, `/help`. |
 
 ## Install
 
@@ -42,6 +43,10 @@ Then create `~/.pi/agent/pi-qqbot.json`:
   "approve": {
     "tools": ["bash", "powershell", "write", "edit"],
     "remember": true
+  },
+  "queue": {
+    "max": 20,
+    "ack": true
   }
 }
 ```
@@ -56,6 +61,8 @@ Then create `~/.pi/agent/pi-qqbot.json`:
 | `approve.tools` | `["bash","powershell","write","edit"]` | Tools that require approval; tools annotated `destructiveHint` are always gated too |
 | `approve.remember` | `true` | Remember the decision per tool inside the session (no more prompts for that tool) |
 | `commands` | see below | Slash-command routing gates: `passthrough`, `allowReload`, `allowQuit`, `allowSession` |
+| `queue.max` | `20` | How many messages may wait while a task runs; `0` disables queueing (busy messages are refused as before) |
+| `queue.ack` | `true` | Reply to QQ when a queued [message](#queueing-while-busy) starts (the "queued" ack is always sent) |
 
 Credentials can also come from the `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` environment variables.
 
@@ -66,8 +73,9 @@ Start pi, then message the bot in QQ; pi handles it and replies.
 | Command | Description |
 |---|---|
 | `/reset` | Clear the reply buffer, approval memory and session-wide auto-approve (**does not** switch sessions — send `/new` for that) |
-| `/status` | Show busy/idle state, auto-approve state and pending approval count |
-| `/cancel` | **Interrupt the task that is running right now** (aliases: `/stop`, `/abort`, 「取消」, 「停止」, 「中止」, 「终止」, 「算了」) |
+| `/status` | Show busy/idle state, queue length, auto-approve state and pending approval count |
+| `/queue` | Show the queue (aliases: `/q`); `/queue clear` empties it, `/queue drop <id>` removes one entry |
+| `/cancel` | **Interrupt the task that is running right now** and empty the queue (aliases: `/stop`, `/abort`, 「取消」, 「停止」, 「中止」, 「终止」, 「算了」) |
 | `/help` | Show help |
 
 ### Slash commands from QQ
@@ -104,6 +112,9 @@ Guards:
 
 - `/reload`, `/new`, `/compact`, `/quit`, `/tree`, `/fork`, `/clone` and `/resume` refuse to run while a task
   is in progress — send `/cancel` first.
+- Prompt templates and `/skill:name` start an agent run, so while a task is in progress they are
+  **queued** like ordinary messages (see [Queueing while busy](#queueing-while-busy)). Extension commands
+  that manage their own LLM interaction still run immediately.
 - Selection commands (`/tree`, `/fork`, `/resume`) answer with a numbered list of at most 10 entries, scoped to
   the user who asked and valid for 10 minutes. The next bare number from that user executes the choice; anything
   else (or 「取消」) abandons it. A number without a pending list is ordinary chat.
@@ -115,6 +126,39 @@ Guards:
   hard-coded here because pi does not export its built-in list; any unknown `/word` falls back to
   plain text.
 
+### Queueing while busy
+
+pi's session runs one agent run at a time, so the bot serializes QQ input itself:
+
+```text
+you: 帮我把测试跑一遍
+bot: 收到，正在处理
+you: 顺便看看 README 有没有错别字
+bot: 已排队 #1，当前任务结束后自动执行。发 /queue 查看队列，/cancel 可中止当前任务并清空队列。
+you: /queue
+bot: 当前任务：处理中（发 /cancel 可中断）
+     队列：1 条（上限 20）
+       1. #1 · 12s 前 · 顺便看看 README 有没有错别字
+     发 /queue clear 清空，/queue drop <编号> 删除一条。
+bot: （第一轮结束后）开始执行队列 #1
+```
+
+Semantics:
+
+- Every message that would start a run — plain chat, prompt templates, `/skill:name` — is queued while a
+  task is running, in arrival order (FIFO). Replies go to the QQ user who sent that message.
+- The next entry starts when pi has **settled** (`agent_settled`, no automatic continuation left), so a
+  retry, a compaction retry or a follow-up turn is never cut in half.
+- The queue holds at most `queue.max` entries; beyond that the message is refused with a notice. `queue.max: 0`
+  restores the old "上一条消息还在处理中" behaviour.
+- If handing a message to pi fails (pi was still finishing the previous run), it is put back at the head of
+  the queue and retried — messages are not lost. A run that already started is never retried, so a failure
+  inside a run cannot execute the same message twice.
+- Control commands are **not** queued: approvals, `/status`, `/queue`, `/reset`, `/help`, the pi built-ins
+  and `/cancel` all act immediately.
+- `/cancel` empties the queue as well, because "cancel" means "stop doing all of this". Use `/queue drop <id>`
+  to remove a single entry instead.
+
 ### Cancelling a run
 
 Long tasks started from QQ (installs, builds, a runaway agent loop) can be interrupted without going
@@ -122,14 +166,16 @@ back to the machine:
 
 ```
 you: /cancel
-bot: 已取消当前任务，并终止了 1 个待审批请求。可以发送新消息继续。
+bot: 已取消当前任务，并终止了 1 个待审批请求，队列中的 2 条已清空。可以发送新消息继续。
 ```
 
-What it does, in order: terminate every pending approval request, call `ctx.abort()` on the current
-run (the same path as pressing Escape in the TUI), drop the partially streamed answer so it is not
-sent to QQ, clear the busy flag so the next message is accepted immediately, and reply with a
-confirmation. Replies that only *look* like cancelling — 「取消自动同意」, 「恢复审批」 — still go to the
-approval handler, so the auto-approve switch keeps working as before.
+What it does, in order: terminate every pending approval request, empty the queue, call `ctx.abort()` on
+the current run (the same path as pressing Escape in the TUI), drop the partially streamed answer so it is
+not sent to QQ, keep the busy flag until pi reports `agent_settled` (so messages arriving during the abort
+are queued instead of racing it), and reply with a confirmation. If `agent_settled` never arrives, an
+8-second watchdog releases the busy flag and continues the queue. Replies that only *look* like cancelling
+— 「取消自动同意」, 「恢复审批」 — still go to the approval handler, so the auto-approve switch keeps working
+as before.
 
 Anything else is forwarded to pi as a user message.
 

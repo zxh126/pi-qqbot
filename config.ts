@@ -1,6 +1,14 @@
 import fs from "node:fs";
 import { CONFIG_PATH } from "./constants";
 import { DEFAULT_COMMANDS, type CommandConfig } from "./slash";
+import { DEFAULT_QUEUE_MAX } from "./queue";
+
+export interface QueueConfig {
+  /** 忙碌时最多排队多少条消息；0 = 关闭排队（忙碌时直接拒绝） */
+  max: number;
+  /** 排队任务开始执行时是否给 QQ 回执（入队回执不受此开关控制） */
+  ack: boolean;
+}
 
 export interface ApproveConfig {
   /** 需要 QQ 审批的工具名（如 bash/powershell/write/edit） */
@@ -20,6 +28,8 @@ export interface QQBotConfig {
   approve: ApproveConfig;
   /** QQ 侧斜杠命令的路由开关（/reload、/new… 以及扩展命令透传） */
   commands: CommandConfig;
+  /** 忙碌时的消息队列 */
+  queue: QueueConfig;
 }
 
 export function loadConfig(): QQBotConfig | null {
@@ -49,6 +59,10 @@ export function loadConfig(): QQBotConfig | null {
       allowReload: file.commands?.allowReload ?? DEFAULT_COMMANDS.allowReload,
       allowQuit: file.commands?.allowQuit ?? DEFAULT_COMMANDS.allowQuit,
       allowSession: file.commands?.allowSession ?? DEFAULT_COMMANDS.allowSession,
+    },
+    queue: {
+      max: file.queue?.max ?? DEFAULT_QUEUE_MAX,
+      ack: file.queue?.ack ?? true,
     },
   };
 }
