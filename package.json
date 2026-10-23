@@ -1,10 +1,18 @@
 {
   "name": "@zxh126/pi-qqbot",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Bridge the Pi coding agent into QQ private chats, with remote tool-call approval",
   "license": "MIT",
-  "keywords": ["pi-package", "pi", "qq", "qqbot", "bot", "coding-agent", "approval"],
+  "keywords": [
+    "pi-package",
+    "pi",
+    "qq",
+    "qqbot",
+    "bot",
+    "coding-agent",
+    "approval"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://gitee.com/zxh126/pi-qqbot.git"
@@ -14,9 +22,18 @@
     "url": "https://gitee.com/zxh126/pi-qqbot/issues"
   },
   "pi": {
-    "extensions": ["./index.ts"]
+    "extensions": [
+      "./index.ts"
+    ]
   },
-  "files": ["*.ts", "qq", "util", "README.md", "README.zh-CN.md", "LICENSE"],
+  "files": [
+    "*.ts",
+    "qq",
+    "util",
+    "README.md",
+    "docs",
+    "LICENSE"
+  ],
   "dependencies": {
     "ws": "^8.18.0",
     "proper-lockfile": "^4.1.2"
