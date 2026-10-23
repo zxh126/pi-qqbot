@@ -14,6 +14,7 @@ import { AuthManager } from "./qq/auth";
 import { QQApi } from "./qq/api";
 import { createGatewayUrlFetcher, QQGateway, QQMessage } from "./qq/gateway";
 import { Approver } from "./approver";
+import { routeSlash, runBridge } from "./slash";
 import { ReplyBuffer } from "./stream-buffer";
 import { splitText } from "./util/chunk";
 
@@ -30,6 +31,10 @@ interface State {
   busy: boolean;
   /** 当前 run 的上下文（用来 abort）；run 结束或取消后清空 */
   ctx: ExtensionContext | null;
+  /** 最近一条 QQ 消息的发送者：桥接命令用它回执 */
+  lastOpenid: string | null;
+  /** /qq 桥接命令的回执通道（每次收到 QQ 消息时刷新） */
+  bridgeReply: ((text: string) => void) | null;
   /** 本轮已被用户取消：settle 时丢弃半截回复 */
   cancelled: boolean;
 }
@@ -47,6 +52,8 @@ export default function (pi: ExtensionAPI) {
     passiveRefs: new Map(),
     busy: false,
     ctx: null,
+    lastOpenid: null,
+    bridgeReply: null,
     cancelled: false,
   };
 
@@ -204,6 +211,27 @@ export default function (pi: ExtensionAPI) {
     state.gateway = null;
     state.api = null;
   });
+
+  // ---- /qq：QQ 侧命令的桥接入口 ----
+  // pi 只对「扩展命令」执行派发，内置命令（/reload、/new…）只能在 TUI/RPC 层跑；
+  // 而 reload()/newSession() 又必须拿到 ExtensionCommandContext。于是注册一个扩展
+  // 命令，QQ 侧收到 /reload 时改派 /qq reload，就能在合法的命令上下文里执行。
+  pi.registerCommand("qq", {
+    description: "pi-qqbot 内部桥接：/qq <reload|new|compact|quit|session|name|model|thinking> [args]",
+    handler: async (args, ctx) => {
+      const trimmed = args.trim();
+      const space = trimmed.indexOf(" ");
+      const sub = (space === -1 ? trimmed : trimmed.slice(0, space)).toLowerCase();
+      const rest = (space === -1 ? "" : trimmed.slice(space + 1)).trim();
+      const reply = (text: string) => state.bridgeReply?.(text);
+      try {
+        await runBridge(sub, rest, ctx, pi, reply);
+      } catch (e) {
+        log("[/qq] 桥接失败:", String(e));
+        reply(`/${sub} 执行失败：${String(e).slice(0, 200)}`);
+      }
+    },
+  });
 }
 
 /** 取消/停止这类「打断当前任务」的表达 */
@@ -282,6 +310,24 @@ export async function handleMessage(
       return;
     }
 
+    // 斜杠命令路由：pi 扩展命令 → 可接管的内置命令 → 仅主机可用的内置命令 → 普通文字
+    state.lastOpenid = msg.openid;
+    state.bridgeReply = (text: string) => {
+      void replyTo(api, state, msg.openid, text);
+    };
+    const routed = await routeSlash(
+      {
+        listPiCommands: () => (pi.getCommands?.() ?? []) as { name: string }[],
+        dispatch: (text: string) => pi.sendUserMessage(text, { expandPromptTemplates: true }),
+        reply: (text: string) => replyTo(api, state, msg.openid, text),
+        busy: state.busy,
+        cfg: cfg.commands,
+        log,
+      },
+      msg.content,
+    );
+    if (routed !== "text") return;
+
     // 远程审批回复优先
     const parsed = state.approver.parseReply(msg.content.trim());
     if (parsed) {
@@ -344,11 +390,12 @@ export async function handleMessage(
         msg.openid,
         [
           "pi-qqbot 指令:",
-          "/new — 开新会话（清空审批记忆/自动同意）",
-          "/status — 查看状态",
+          "/status — 查看状态（忙闲 / 自动同意 / 待审批）",
+          "/reset — 清空回复缓冲、审批记忆与自动同意（不换会话；换会话发 /new）",
           "/cancel（或「取消」「停止」）— 中断正在运行的任务",
           "/help — 帮助",
-          "其余文本交给 pi 处理。",
+          "pi 的命令优先：/reload /new /compact /session /name /model /thinking，以及扩展命令、模板与 /skill:xxx。",
+          "其余文本交给 pi 当作对话处理。",
         ].join("\n"),
       );
       return;
@@ -366,10 +413,10 @@ export async function handleMessage(
       );
       return;
     }
-    if (cmd === "new") {
+    if (cmd === "reset") {
       state.replyBuffer.reset();
       state.approver.reset();
-      await replyTo(api, state, msg.openid, "已重置（含审批记忆/自动同意），下一条消息开启新对话。");
+      await replyTo(api, state, msg.openid, "已重置（回复缓冲/审批记忆/自动同意）。要开新会话请发 /new。");
       return;
     }
 
@@ -415,9 +462,11 @@ async function replyTo(
   }
 }
 
-function parseCommand(text: string): "new" | "status" | "help" | null {
-  const m = /^\/(new|status|help)\s*$/i.exec(text.trim());
-  return m ? (m[1].toLowerCase() as "new" | "status" | "help") : null;
+function parseCommand(text: string): "reset" | "status" | "help" | null {
+  // 注意：/new 现在属于 pi 的内置命令（由 slash 路由接管，真的开新会话），
+  // 本地的「清缓冲/清审批记忆」改名为 /reset。
+  const m = /^\/(reset|status|help)\s*$/i.exec(text.trim());
+  return m ? (m[1].toLowerCase() as "reset" | "status" | "help") : null;
 }
 
 /** 从 tool_call 事件提取可读摘要，让用户在 QQ 里看清要执行什么 */

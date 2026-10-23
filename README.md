@@ -15,7 +15,8 @@ Bridge the **[Pi](https://pi.dev) coding agent** into QQ private (C2C) chats: se
 | **Session-scoped "always allow"** | Reply 「以后都同意」 and every approval request in the **current session** is auto-approved, including the one already waiting. |
 | **Single-instance lock** | Only one pi process hosts the QQ gateway; the others stand by and take over automatically when the host exits. |
 | **Cancel a running task** | Send `/cancel` (or 「取消」/「停止」) and the current run is aborted immediately — the QQ reply, the pending tool calls and the half-written answer are all cleaned up. |
-| **Built-in commands** | `/new`, `/status`, `/cancel`, `/help`. |
+| **Slash-command routing** | QQ messages starting with `/` are routed: pi extension commands, prompt templates and `/skill:name` are dispatched to pi; a set of pi built-ins (`/reload`, `/new`, `/compact`, `/session`, `/name`, `/model`, `/thinking`, `/quit`) is taken over; host-only commands are answered instead of being fed to the model. |
+| **Built-in commands** | `/status`, `/reset`, `/cancel`, `/help`. |
 
 ## Install
 
@@ -54,6 +55,7 @@ Then create `~/.pi/agent/pi-qqbot.json`:
 | `streaming` | `false` | Reserved, streaming is not enabled in v1 |
 | `approve.tools` | `["bash","powershell","write","edit"]` | Tools that require approval; tools annotated `destructiveHint` are always gated too |
 | `approve.remember` | `true` | Remember the decision per tool inside the session (no more prompts for that tool) |
+| `commands` | see below | Slash-command routing gates: `passthrough`, `allowReload`, `allowQuit`, `allowSession` |
 
 Credentials can also come from the `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` environment variables.
 
@@ -63,10 +65,47 @@ Start pi, then message the bot in QQ; pi handles it and replies.
 
 | Command | Description |
 |---|---|
-| `/new` | Reset: clear the reply buffer, approval memory and session-wide auto-approve |
+| `/reset` | Clear the reply buffer, approval memory and session-wide auto-approve (**does not** switch sessions — send `/new` for that) |
 | `/status` | Show busy/idle state, auto-approve state and pending approval count |
 | `/cancel` | **Interrupt the task that is running right now** (aliases: `/stop`, `/abort`, 「取消」, 「停止」, 「中止」, 「终止」, 「算了」) |
 | `/help` | Show help |
+
+### Slash commands from QQ
+
+Any message that starts with `/` is routed before it can become a chat prompt:
+
+| # | Kind | Behaviour |
+|---|---|---|
+| 1 | pi **extension commands**, prompt templates, `/skill:name` | dispatched to pi with `expandPromptTemplates: true`, so things like `/usage`, `/cost` or your own commands work from QQ |
+| 2 | pi built-ins this bridge can take over | re-implemented through the extension API (table below) |
+| 3 | pi built-ins that only exist in the TUI | answered with "run it on the host", never sent to the model |
+| 4 | everything else (`/tmp 里有什么`, `/etc 看看` …) | ordinary chat |
+
+| QQ command | What happens | Gate |
+|---|---|---|
+| `/reload` | reloads extensions / skills / templates / themes — **the bot restarts too** and reconnects the gateway | `commands.allowReload` (default **false**) |
+| `/new` | real new pi session (`ctx.newSession()`) | `commands.allowSession` |
+| `/compact [instructions]` | compacts the context | `commands.allowSession` |
+| `/session` | session id / cwd / model / thinking level / context usage | `commands.allowSession` |
+| `/name [name]` | get or set the session name | `commands.allowSession` |
+| `/model [provider/model]` | list available models or switch | `commands.allowSession` |
+| `/thinking [level]` | get or set the thinking level | `commands.allowSession` |
+| `/quit` | shuts the host pi down | `commands.allowQuit` (default **false**) |
+
+Host-only (answered, never forwarded to the model): `/settings`, `/hotkeys`, `/changelog`,
+`/trust`, `/login`, `/logout`, `/scoped-models`, `/llama`, `/tree`, `/fork`, `/clone`, `/resume`,
+`/import`, `/export`, `/share`, `/bug`, `/copy`, `/privacy`, `/handoff`.
+
+Guards:
+
+- `/reload`, `/new`, `/compact` and `/quit` refuse to run while a task is in progress — send `/cancel` first.
+- `/reload` is off by default: it restarts the bot, and if the new code fails to load the bot stays
+  down until someone fixes it on the host. Turn it on with `commands.allowReload: true`.
+- Why the indirection: pi only dispatches **extension** commands from a message
+  (`prompt()` → `_tryExecuteExtensionCommand`), and `reload()` / `newSession()` are command-context
+  APIs. So this extension registers `/qq` and forwards `/reload` → `/qq reload`. Built-in names are
+  hard-coded here because pi does not export its built-in list; any unknown `/word` falls back to
+  plain text.
 
 ### Cancelling a run
 

@@ -15,7 +15,8 @@
 | **会话级「以后都同意」** | 回复「以后都同意」，**当前会话**内所有审批请求直接放行，连已经挂起的那条也一起放行。 |
 | **单实例锁** | 只有一个 pi 进程作为宿主连接 QQ，其余待命，宿主退出后自动接管。 |
 | **中断正在运行的任务** | 发 `/cancel`（或「取消」/「停止」），当前任务立刻中断 —— QQ 回复、待审批工具调用、写到一半的回答一并清理。 |
-| **内置指令** | `/new`、`/status`、`/cancel`、`/help`。 |
+| **斜杠命令路由** | 以 `/` 开头的 QQ 消息会先被路由：pi 的扩展命令、prompt 模板、`/skill:name` 交给 pi 派发；一部分 pi 内置命令（`/reload`、`/new`、`/compact`、`/session`、`/name`、`/model`、`/thinking`、`/quit`）由本扩展接管；只能在主机执行的内置命令直接回执，不会送给模型。 |
+| **内置指令** | `/status`、`/reset`、`/cancel`、`/help`。 |
 
 ## 安装
 
@@ -54,6 +55,7 @@ pi install ./pi-qqbot
 | `streaming` | `false` | 预留，v1 未启用流式 |
 | `approve.tools` | `["bash","powershell","write","edit"]` | 需要审批的工具名；带 `destructiveHint` 注解的工具同样会拦截 |
 | `approve.remember` | `true` | 会话内按工具记住决策（同类工具不再重复询问） |
+| `commands` | 见下 | 斜杠命令路由开关：`passthrough`、`allowReload`、`allowQuit`、`allowSession` |
 
 也可用环境变量 `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` 代替文件里的凭据。
 
@@ -63,10 +65,46 @@ pi install ./pi-qqbot
 
 | 指令 | 说明 |
 |---|---|
-| `/new` | 重置：清空回复缓冲、审批记忆与自动同意开关 |
+| `/reset` | 重置：清空回复缓冲、审批记忆与自动同意开关（**不换会话**，换会话发 `/new`） |
 | `/status` | 查看忙闲状态、自动同意状态、待审批数量 |
 | `/cancel` | **中断当前正在运行的任务**（别名：`/stop`、`/abort`、「取消」、「停止」、「中止」、「终止」、「算了」） |
 | `/help` | 帮助 |
+
+### QQ 里的斜杠命令
+
+任何以 `/` 开头的消息都会先走路由，再决定是否当成对话：
+
+| # | 类型 | 行为 |
+|---|---|---|
+| 1 | pi 的**扩展命令**、prompt 模板、`/skill:name` | 以 `expandPromptTemplates: true` 派发给 pi，所以 `/usage`、`/cost` 或你自己注册的命令在 QQ 里也能用 |
+| 2 | 本桥接能接管的 pi 内置命令 | 用扩展 API 重新实现（见下表） |
+| 3 | 只能在 TUI 里跑的 pi 内置命令 | 回执「请在主机执行」，**不会**送进模型 |
+| 4 | 其余（`/tmp 里有什么`、`/etc 看看` …） | 当普通对话处理 |
+
+| QQ 命令 | 实际动作 | 开关 |
+|---|---|---|
+| `/reload` | 重载扩展 / 技能 / 模板 / 主题 —— **bot 自己也会重启**并重连网关 | `commands.allowReload`（默认 **false**） |
+| `/new` | 真正开新会话（`ctx.newSession()`） | `commands.allowSession` |
+| `/compact [指令]` | 压缩上下文 | `commands.allowSession` |
+| `/session` | 会话 id / cwd / 模型 / 思考等级 / 上下文用量 | `commands.allowSession` |
+| `/name [名字]` | 查看或设置会话名 | `commands.allowSession` |
+| `/model [provider/model]` | 列出可用模型或切换 | `commands.allowSession` |
+| `/thinking [等级]` | 查看或设置思考等级 | `commands.allowSession` |
+| `/quit` | 关掉主机上的 pi | `commands.allowQuit`（默认 **false**） |
+
+只能在主机执行（回执，不转发给模型）：`/settings`、`/hotkeys`、`/changelog`、`/trust`、`/login`、
+`/logout`、`/scoped-models`、`/llama`、`/tree`、`/fork`、`/clone`、`/resume`、`/import`、`/export`、
+`/share`、`/bug`、`/copy`、`/privacy`、`/handoff`。
+
+约束：
+
+- 有任务在跑时，`/reload`、`/new`、`/compact`、`/quit` 会拒绝执行 —— 先发 `/cancel`。
+- `/reload` 默认关闭：它会重启 bot，如果新代码加载失败，bot 会一直哑着，只能在主机上救。
+  置 `commands.allowReload: true` 才启用。
+- 为什么要绕一层：pi 只对**扩展命令**执行派发（`prompt()` → `_tryExecuteExtensionCommand`），而
+  `reload()` / `newSession()` 又只能在命令上下文里调用。于是本扩展注册了 `/qq`，把 `/reload`
+  改派成 `/qq reload`。内置命令名是硬编码的（pi 没有把内置清单导出给扩展）；任何不认识的
+  `/xxx` 都会退回当普通文字。
 
 ### 取消正在运行的任务
 

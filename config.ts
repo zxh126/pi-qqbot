@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { CONFIG_PATH } from "./constants";
+import { DEFAULT_COMMANDS, type CommandConfig } from "./slash";
 
 export interface ApproveConfig {
   /** 需要 QQ 审批的工具名（如 bash/powershell/write/edit） */
@@ -17,6 +18,8 @@ export interface QQBotConfig {
   streaming: boolean;
   toolProgress: boolean;
   approve: ApproveConfig;
+  /** QQ 侧斜杠命令的路由开关（/reload、/new… 以及扩展命令透传） */
+  commands: CommandConfig;
 }
 
 export function loadConfig(): QQBotConfig | null {
@@ -40,6 +43,12 @@ export function loadConfig(): QQBotConfig | null {
     approve: {
       tools: file.approve?.tools ?? ["bash", "powershell", "write", "edit"],
       remember: file.approve?.remember ?? true,
+    },
+    commands: {
+      passthrough: file.commands?.passthrough ?? DEFAULT_COMMANDS.passthrough,
+      allowReload: file.commands?.allowReload ?? DEFAULT_COMMANDS.allowReload,
+      allowQuit: file.commands?.allowQuit ?? DEFAULT_COMMANDS.allowQuit,
+      allowSession: file.commands?.allowSession ?? DEFAULT_COMMANDS.allowSession,
     },
   };
 }
