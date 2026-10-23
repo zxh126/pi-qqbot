@@ -1,0 +1,117 @@
+# pi-qqbot
+
+把 **[Pi](https://pi.dev) coding agent** 接入 QQ 单聊的桥接插件：在 QQ 里发一句话，让 AI 在运行 pi 的那台机器上干活 —— 执行危险工具前会先在 QQ 里向你申请审批。
+
+[English](README.md) | **简体中文**
+
+> **单会话设计（v1）**：所有 QQ 用户共用同一个 pi 会话。多用户/多会话后续基于 pi SDK 实现。
+
+## 功能
+
+| 功能 | 说明 |
+|---|---|
+| **对话驱动 agent** | QQ 单聊消息送入当前 pi 会话，AI 的回复发回 QQ（长文本自动分片）。 |
+| **远程审批** | pi 执行 `bash` / `powershell` / `write` / `edit`，或任何带 `destructiveHint` 注解的工具前，先在 QQ 里申请审批。 |
+| **会话级「以后都同意」** | 回复「以后都同意」，**当前会话**内所有审批请求直接放行，连已经挂起的那条也一起放行。 |
+| **单实例锁** | 只有一个 pi 进程作为宿主连接 QQ，其余待命，宿主退出后自动接管。 |
+| **内置指令** | `/new`、`/status`、`/help`。 |
+
+## 安装
+
+```bash
+# 从 npm 安装
+pi install npm:@zxh126/pi-qqbot
+
+# 或从本地目录安装（需要先装依赖）
+npm install
+pi install ./pi-qqbot
+```
+
+然后创建 `~/.pi/agent/pi-qqbot.json`：
+
+```json
+{
+  "appId": "你的AppID",
+  "appSecret": "你的AppSecret",
+  "sandbox": true,
+  "allowlist": [],
+  "markdownReply": false,
+  "streaming": false,
+  "approve": {
+    "tools": ["bash", "powershell", "write", "edit"],
+    "remember": true
+  }
+}
+```
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `appId` / `appSecret` | 必填 | QQ 开放平台机器人凭据 |
+| `sandbox` | `false` | 未提审上线的 bot 用 `true`（沙箱环境） |
+| `allowlist` | `[]` | openid 白名单，空 = 不限制 |
+| `markdownReply` | `false` | QQ 单聊不支持 markdown，保持 `false` |
+| `streaming` | `false` | 预留，v1 未启用流式 |
+| `approve.tools` | `["bash","powershell","write","edit"]` | 需要审批的工具名；带 `destructiveHint` 注解的工具同样会拦截 |
+| `approve.remember` | `true` | 会话内按工具记住决策（同类工具不再重复询问） |
+
+也可用环境变量 `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` 代替文件里的凭据。
+
+## 使用
+
+启动 pi 后，在 QQ 里给机器人发消息，pi 会处理并回复。
+
+| 指令 | 说明 |
+|---|---|
+| `/new` | 重置：清空回复缓冲、审批记忆与自动同意开关 |
+| `/status` | 查看忙闲状态、自动同意状态、待审批数量 |
+| `/help` | 帮助 |
+
+其余文本都作为用户消息交给 pi。
+
+## 远程审批
+
+```text
+[审批 #1] bash: rm -rf node_modules
+回复「同意 1」批准，「拒绝 1」拒绝，「停止」终止本轮。
+要本会话内全部放行，回复「以后都同意」（可用「取消自动同意」关闭）。
+```
+
+回复用语（审批关键词以中文为主，也支持英文别名）：
+
+| 意图 | 回复 |
+|---|---|
+| 批准某条 | `同意 1` / `allow 1`；裸 `同意` / `allow` 作用于最早的一条待审批 |
+| 拒绝某条 | `拒绝 1` / `deny 1`；裸 `拒绝` / `deny` 作用于最早的一条待审批 |
+| 终止当前待审批 | `停止` |
+| 本会话全部放行 | `以后都同意`、`一直同意`、`全部放行`、`别再问了`、`always allow` |
+| 恢复逐条审批 | `取消自动同意`、`恢复审批`、`以后都不同意` |
+
+语义说明：
+
+- **仅当前会话有效**：自动同意开关只存在于内存，`/new`、pi 新会话，或回复「取消自动同意」类用语后立即失效；不写盘、不跨进程保留。
+- 该开关是**用户的显式指令**，**不受 `approve.remember` 配置限制**。
+- `approve.remember: true` 时会额外**按工具名**记住决策：同意过一次 `bash`，本会话后续 `bash` 不再询问（`/new` 清除）。
+- 审批请求 **10 分钟**超时后自动拒绝并通知；超时**不会**被记成“拒绝”，下次仍会询问。
+- 没有待审批请求时，这类文本会作为普通消息转交给 pi。
+
+## 单实例锁
+
+QQ 网关对同一 bot 只保留一个活跃连接。插件用 `proper-lockfile` 文件锁（`~/.pi/agent/pi-qqbot-<appId>.lock`）：
+
+- 抢到锁的进程 = 宿主，连接 QQ；
+- 其余进程待命，每 5 秒重试；
+- 宿主退出或崩溃（30 秒心跳超时）后，待命进程自动接管。
+
+## 前置条件
+
+1. 在 [QQ 开放平台](https://q.qq.com/) 创建机器人，拿到 **AppID** 与 **AppSecret**。
+2. 未上线阶段配置**沙箱单聊账号**，并把 `sandbox` 设为 `true`。
+3. 正式环境填写服务器公网出口 IP 白名单。
+
+## 日志
+
+调试日志写入 `~/.pi/agent/pi-qqbot.log`。
+
+## License
+
+MIT

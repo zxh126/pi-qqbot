@@ -3,8 +3,19 @@
  * - 每个待审批请求生成编号，发到 QQ，等用户回复「同意/拒绝 N」或「停止」。
  * - register 返回一个 Promise，QQ 回复后 resolve 决策。
  * - remember 记忆：会话内同意/拒绝某工具后，同类工具不再询问。
+ * - 自动同意（「以后都同意」）：会话级开关，开启后本会话内所有需审批的工具直接放行，
+ *   直到 /new、新会话或回复「取消自动同意」为止（不跨会话、不写盘）。
  */
-export type ApproveDecision = "allow" | "block" | "terminate";
+export type ApproveDecision = "allow" | "block" | "terminate" | "timeout";
+
+/** parseReply 的解析结果：前四种对应具体动作，always/revoke 操作会话级自动同意 */
+export type ParsedDecision = "allow" | "block" | "terminate" | "always" | "revoke";
+
+export interface ParsedReply {
+  decision: ParsedDecision;
+  /** 缺省表示「作用于最早的一条待审批」，没有待审批时按普通消息处理 */
+  seq?: number;
+}
 
 interface PendingApproval {
   summary: string;
@@ -12,12 +23,37 @@ interface PendingApproval {
   resolve: (decision: ApproveDecision) => void;
 }
 
+/** 「以后都同意」类表达 */
+const RE_ALWAYS =
+  /(以后|之后|今后|一直|全都|全部|都)\s*(同意|允许|批准|放行)|别再(问|烦|提示)|always\s*(allow|yes)/i;
+/** 「取消自动同意」类表达（含「以后都不同意」） */
+const RE_REVOKE =
+  /(取消|关闭|结束|停止)\s*自动同意|^恢复审批$|(以后|之后|今后|都|全部)\s*不(同意|允许|批准|放行)/;
+/** 「停止」终止本轮 */
+const RE_TERMINATE = /^停止$/;
+/** 带或不带编号的批准/拒绝 */
+const RE_DECIDE = /^(同意|批准|放行|允许|allow|拒绝|驳回|deny)\s*(\d+)?$/i;
+
 export class Approver {
   private pending = new Map<number, PendingApproval>();
   private rememberMap = new Map<string, ApproveDecision>();
   private nextSeq = 1;
+  private autoAllow = false;
+  private timeoutMs: number;
 
-  constructor(private timeoutMs: number) {}
+  constructor(timeoutMs: number) {
+    this.timeoutMs = timeoutMs;
+  }
+
+  /** 会话级自动同意是否开启 */
+  get autoAllowed(): boolean {
+    return this.autoAllow;
+  }
+
+  /** 待审批请求数量 */
+  get pendingCount(): number {
+    return this.pending.size;
+  }
 
   /** 会话内是否已记住某工具的决策 */
   isRemembered(toolName: string): ApproveDecision | undefined {
@@ -32,7 +68,7 @@ export class Approver {
     const done = new Promise<ApproveDecision>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(seq);
-        resolve("block");
+        resolve("timeout");
         onTimeout?.();
       }, this.timeoutMs);
       this.pending.set(seq, { summary, timer, resolve });
@@ -45,15 +81,29 @@ export class Approver {
     return [
       `[审批 #${seq}] ${item?.summary ?? ""}`,
       `回复「同意 ${seq}」批准，「拒绝 ${seq}」拒绝，「停止」终止本轮。`,
+      `要本会话内全部放行，回复「以后都同意」（可用「取消自动同意」关闭）。`,
     ].join("\n");
   }
 
-  parseReply(text: string): { decision: ApproveDecision; seq?: number } | null {
+  /** 最早（编号最小）的待审批请求 */
+  oldestSeq(): number | undefined {
+    let oldest: number | undefined;
+    for (const seq of this.pending.keys()) {
+      if (oldest === undefined || seq < oldest) oldest = seq;
+    }
+    return oldest;
+  }
+
+  parseReply(text: string): ParsedReply | null {
     const t = text.trim();
-    if (/^停止$/.test(t)) return { decision: "terminate" };
-    const m = /^(同意|拒绝)\s*(\d+)$/.exec(t);
+    if (!t) return null;
+    if (RE_REVOKE.test(t)) return { decision: "revoke" };
+    if (RE_ALWAYS.test(t)) return { decision: "always" };
+    if (RE_TERMINATE.test(t)) return { decision: "terminate" };
+    const m = RE_DECIDE.exec(t);
     if (!m) return null;
-    return { decision: m[1] === "同意" ? "allow" : "block", seq: Number(m[2]) };
+    const allow = /^(同意|批准|放行|允许|allow)$/i.test(m[1]);
+    return { decision: allow ? "allow" : "block", seq: m[2] ? Number(m[2]) : undefined };
   }
 
   confirm(seq: number, decision: ApproveDecision): boolean {
@@ -65,23 +115,39 @@ export class Approver {
     return true;
   }
 
+  /** 放行所有待审批请求（开启自动同意时用） */
+  allowAll(): number {
+    return this.resolveAll("allow");
+  }
+
   /** 终止所有待审批请求（「停止」） */
   terminateAll(): number {
-    let count = 0;
-    for (const [seq, item] of [...this.pending]) {
-      clearTimeout(item.timer);
-      this.pending.delete(seq);
-      item.resolve("terminate");
-      count++;
-    }
-    return count;
+    return this.resolveAll("terminate");
+  }
+
+  /** 开启/关闭会话级自动同意 */
+  setAutoAllow(on: boolean): void {
+    this.autoAllow = on;
   }
 
   remember(toolName: string, decision: ApproveDecision) {
     this.rememberMap.set(toolName, decision);
   }
 
+  /** 清空会话状态（remember 记忆 + 自动同意开关） */
   reset() {
     this.rememberMap.clear();
+    this.autoAllow = false;
+  }
+
+  private resolveAll(decision: ApproveDecision): number {
+    let count = 0;
+    for (const [seq, item] of [...this.pending]) {
+      clearTimeout(item.timer);
+      this.pending.delete(seq);
+      item.resolve(decision);
+      count++;
+    }
+    return count;
   }
 }

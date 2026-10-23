@@ -1,26 +1,38 @@
 # pi-qqbot
 
-把 [Pi](https://pi.dev) coding agent 接入 QQ 单聊的桥接插件：在 QQ 里和 AI 对话，驱动 pi 干活。
+Bridge the **[Pi](https://pi.dev) coding agent** into QQ private (C2C) chats: send a message from QQ and let the agent work on the machine where pi runs — with remote approval before it executes dangerous tools.
 
-> 单会话版：所有 QQ 用户共用同一个 pi 会话（v1 设计，多用户多会话后续用 SDK 方案实现）。
+**English** | [简体中文](README.zh-CN.md)
 
-## 功能
+> **Single-session design (v1):** every QQ user shares one pi session. Multi-user / multi-session support is planned on top of the pi SDK.
 
-- **对话驱动 pi**：QQ 单聊消息送入当前 pi 会话，AI 回复发回 QQ。
-- **QQ 远程审批**：pi 执行 `bash` / `powershell` 等命令类工具时，先在 QQ 里发「同意 N / 拒绝 N」请求，用户回复后放行/拦截。
-- **单实例锁**：多个 pi 实例只会有「宿主」连接 QQ，其余待命，宿主退出后自动接管。
-- **内置指令**：`/new` 重置、`/status` 状态、`/help` 帮助。
+## Features
 
-## 安装
+| Feature | Description |
+|---|---|
+| **Chat-driven agent** | QQ private messages are fed into the current pi session; the assistant's answer is sent back to QQ (long replies are split automatically). |
+| **Remote approval** | Before pi runs `bash` / `powershell` / `write` / `edit` — or any tool annotated `destructiveHint` — the bot asks in QQ first. |
+| **Session-scoped "always allow"** | Reply 「以后都同意」 and every approval request in the **current session** is auto-approved, including the one already waiting. |
+| **Single-instance lock** | Only one pi process hosts the QQ gateway; the others stand by and take over automatically when the host exits. |
+| **Built-in commands** | `/new`, `/status`, `/help`. |
 
-1. 把本目录放到 `~/.pi/agent/extensions/pi-qqbot/`（或作为 Pi Package：`pi install ./pi-qqbot`）。
-2. 安装依赖：`npm install`。
-3. 创建配置 `~/.pi/agent/pi-qqbot.json`：
+## Install
+
+```bash
+# from npm
+pi install npm:@zxh126/pi-qqbot
+
+# or from a local checkout (dependencies are needed here)
+npm install
+pi install ./pi-qqbot
+```
+
+Then create `~/.pi/agent/pi-qqbot.json`:
 
 ```json
 {
-  "appId": "你的AppID",
-  "appSecret": "你的AppSecret",
+  "appId": "YOUR_APP_ID",
+  "appSecret": "YOUR_APP_SECRET",
   "sandbox": true,
   "allowlist": [],
   "markdownReply": false,
@@ -32,57 +44,73 @@
 }
 ```
 
-| 字段 | 默认 | 说明 |
-|------|------|------|
-| `appId` / `appSecret` | 必填 | QQ 开放平台机器人凭据 |
-| `sandbox` | `false` | 未提审上线的 bot 用 `true`（沙箱环境） |
-| `allowlist` | `[]` | openid 白名单，空 = 不限制 |
-| `markdownReply` | `false` | QQ 单聊不支持 markdown，保持 `false` |
-| `streaming` | `false` | 预留，v1 未启用流式 |
-| `approve.tools` | `["bash","powershell","write","edit"]` | 需要 QQ 审批的工具名；另有 `destructiveHint` 注解的工具也会拦截 |
-| `approve.remember` | `true` | 会话内记住选择：同意/拒绝后同类工具不再询问 |
+| Field | Default | Description |
+|---|---|---|
+| `appId` / `appSecret` | required | Credentials of your QQ Open Platform bot |
+| `sandbox` | `false` | Set `true` while the bot is not yet published (sandbox environment) |
+| `allowlist` | `[]` | openid allowlist; empty means no restriction |
+| `markdownReply` | `false` | QQ private chat does not support markdown, keep `false` |
+| `streaming` | `false` | Reserved, streaming is not enabled in v1 |
+| `approve.tools` | `["bash","powershell","write","edit"]` | Tools that require approval; tools annotated `destructiveHint` are always gated too |
+| `approve.remember` | `true` | Remember the decision per tool inside the session (no more prompts for that tool) |
 
-也可用环境变量 `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` 代替文件凭据。
+Credentials can also come from the `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` environment variables.
 
-## 使用
+## Usage
 
-启动 pi 后，在 QQ 里给机器人发消息，pi 会处理并回复。内置指令：
+Start pi, then message the bot in QQ; pi handles it and replies.
 
-- `/new` — 重置会话（清空当前回复缓冲）
-- `/status` — 查看是否空闲
-- `/help` — 帮助
+| Command | Description |
+|---|---|
+| `/new` | Reset: clear the reply buffer, approval memory and session-wide auto-approve |
+| `/status` | Show busy/idle state, auto-approve state and pending approval count |
+| `/help` | Show help |
 
-## 单实例锁
+Anything else is forwarded to pi as a user message.
 
-QQ 网关对同一 bot 只保留一个活跃连接。插件用 `proper-lockfile` 文件锁（`~/.pi/agent/pi-qqbot-<appId>.lock`）：
+## Remote approval
 
-- 抢到锁的实例 = 宿主，连接 QQ；
-- 其余实例待命，每 5 秒重试；
-- 宿主退出或崩溃（30 秒心跳超时）后，待命实例自动接管。
-
-## 远程审批
-
-pi 执行 `bash` / `powershell` / `write` / `edit` 等工具时（或带 `destructiveHint` 注解的工具），会先在 QQ 里发审批请求：
-
-```
+```text
 [审批 #1] bash: rm -rf node_modules
 回复「同意 1」批准，「拒绝 1」拒绝，「停止」终止本轮。
+要本会话内全部放行，回复「以后都同意」（可用「取消自动同意」关闭）。
 ```
 
-- 回复「同意 N」/「拒绝 N」：放行/拦截对应工具调用；
-- 回复「停止」：终止所有待审批请求；
-- `approve.remember: true` 时，本次会话内同类工具记住选择，不再重复询问（`/new` 重置记忆）；
-- 超时（10 分钟）自动拒绝并通知。
+Reply vocabulary (approval keywords are Chinese, with English aliases):
 
-## 前置条件
+| Intent | Reply |
+|---|---|
+| Approve one request | `同意 1` / `allow 1` — a bare `同意` / `allow` applies to the oldest pending request |
+| Reject one request | `拒绝 1` / `deny 1` — a bare `拒绝` / `deny` applies to the oldest pending request |
+| Abort the pending requests | `停止` |
+| Allow everything in this session | `以后都同意`, `一直同意`, `全部放行`, `别再问了`, `always allow` |
+| Back to per-request approval | `取消自动同意`, `恢复审批`, `以后都不同意` |
 
-1. 在 [QQ 开放平台](https://q.qq.com/) 创建机器人，拿到 **AppID** 与 **AppSecret**。
-2. 未上线阶段配置**沙箱单聊账号**，并把 `sandbox` 设为 `true`。
-3. 正式环境填写服务器公网出口 IP 白名单。
+Semantics:
 
-## 日志
+- **Session scope only.** The auto-approve switch lives in memory and lasts until `/new`, a new pi session, or one of the "back to per-request approval" replies. Nothing is persisted, nothing survives a restart.
+- The switch is an **explicit user instruction**, so it is **not** affected by `approve.remember`.
+- `approve.remember: true` additionally remembers the decision **per tool** for the session: after approving `bash` once, later `bash` calls are not asked again (`/new` clears it).
+- Requests time out after **10 minutes** and are rejected with a notification. A timeout is **not** remembered as a rejection — the tool is asked again next time.
+- Approval text that arrives while no request is pending is forwarded to pi as a normal message.
 
-调试日志写入 `~/.pi/agent/pi-qqbot.log`。
+## Single-instance lock
+
+The QQ gateway keeps only one active connection per bot. The extension uses a `proper-lockfile` lock at `~/.pi/agent/pi-qqbot-<appId>.lock`:
+
+- the process that acquires the lock becomes the host and connects to QQ;
+- other processes stand by and retry every 5 seconds;
+- when the host exits or crashes (30 second heartbeat timeout), a standby process takes over.
+
+## Prerequisites
+
+1. Create a bot on the [QQ Open Platform](https://q.qq.com/) and copy its **AppID** / **AppSecret**.
+2. Before the bot is published, configure a **sandbox C2C account** and set `sandbox` to `true`.
+3. In production, add the server's public egress IP to the bot's allowlist.
+
+## Logs
+
+Debug logs are written to `~/.pi/agent/pi-qqbot.log`.
 
 ## License
 

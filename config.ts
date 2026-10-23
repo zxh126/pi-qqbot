@@ -4,7 +4,7 @@ import { CONFIG_PATH } from "./constants";
 export interface ApproveConfig {
   /** 需要 QQ 审批的工具名（如 bash/powershell/write/edit） */
   tools: string[];
-  /** 会话内记住选择：同意/拒绝后同类工具不再询问 */
+  /** 会话内记住选择：同意/拒绝后同类工具不再询问（「以后都同意」不受此开关限制） */
   remember: boolean;
 }
 

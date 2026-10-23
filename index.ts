@@ -80,6 +80,12 @@ export default function (pi: ExtensionAPI) {
     const needsApproval = cfg.approve.tools.includes(toolName) || destructive;
     if (!needsApproval) return; // 放行
 
+    // 会话级自动同意（用户回复过「以后都同意」）：本会话内直接放行，不落盘、不跨会话
+    if (state.approver.autoAllowed) {
+      log("[approve] 自动同意放行:", toolName);
+      return;
+    }
+
     // 会话内已记住的决策
     const remembered = cfg.approve.remember ? state.approver.isRemembered(toolName) : undefined;
     if (remembered === "allow") return; // 已记住放行
@@ -104,7 +110,12 @@ export default function (pi: ExtensionAPI) {
       log("[approve] 用户停止");
       return { block: true, terminate: true, reason: "QQ 用户停止" };
     }
-    // block
+    if (decision === "timeout") {
+      // 超时不写 remember：一次没回复不该永久封死该工具
+      log("[approve] 审批超时 #", seq);
+      return { block: true, reason: `QQ 审批超时（#${seq}）：${summary}` };
+    }
+    // block（用户显式拒绝）
     if (cfg.approve.remember) state.approver.remember(toolName, "block");
     log("[approve] 用户拒绝 #", seq);
     return { block: true, reason: `QQ 用户拒绝了 ${summary}` };
@@ -118,6 +129,8 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     state.cfg = cfg;
+    // 新会话：清空 remember 记忆与自动同意开关（自动同意只在当前会话有效）
+    state.approver.reset();
     log("[setup] 配置已加载 sandbox=", cfg.sandbox);
 
     const restBase = cfg.sandbox ? REST_BASE_SANDBOX : REST_BASE_PROD;
@@ -195,17 +208,52 @@ async function handleMessage(
     if (parsed) {
       if (parsed.decision === "terminate") {
         const n = state.approver.terminateAll();
-        await replyTo(api, state, msg.openid, `已终止 ${n} 个待审批请求`);
+        state.approver.setAutoAllow(false);
+        await replyTo(api, state, msg.openid, `已终止 ${n} 个待审批请求，自动同意已关闭`);
         return;
       }
-      const ok = state.approver.confirm(parsed.seq!, parsed.decision);
-      await replyTo(
-        api,
-        state,
-        msg.openid,
-        ok ? (parsed.decision === "allow" ? `已批准 #${parsed.seq}` : `已拒绝 #${parsed.seq}`) : `#${parsed.seq} 不存在或已超时`,
-      );
-      return;
+      if (parsed.decision === "always") {
+        // 「以后都同意」= 本会话内全部放行：立刻开启开关并放行当前所有待审批
+        state.approver.setAutoAllow(true);
+        const n = state.approver.allowAll();
+        log("[approve] 开启会话级自动同意，放行", n, "个待审批");
+        await replyTo(
+          api,
+          state,
+          msg.openid,
+          [
+            `已开启自动同意：本会话内需审批的工具全部放行${n > 0 ? `，已放行 ${n} 个待审批请求` : ""}。`,
+            "回复「取消自动同意」或 /new 恢复逐条审批。",
+          ].join("\n"),
+        );
+        return;
+      }
+      if (parsed.decision === "revoke") {
+        const was = state.approver.autoAllowed;
+        state.approver.setAutoAllow(false);
+        log("[approve] 关闭自动同意 was=", was);
+        await replyTo(
+          api,
+          state,
+          msg.openid,
+          was ? "已关闭自动同意，恢复逐条审批。" : "当前没有开启自动同意，仍需逐条审批。",
+        );
+        return;
+      }
+      // allow / block：没写编号时作用于最早的一条待审批
+      const seq = parsed.seq ?? state.approver.oldestSeq();
+      if (seq !== undefined) {
+        const ok = state.approver.confirm(seq, parsed.decision);
+        const text = !ok
+          ? `#${seq} 不存在或已超时`
+          : parsed.decision === "allow"
+            ? `已批准 #${seq}`
+            : `已拒绝 #${seq}`;
+        await replyTo(api, state, msg.openid, text);
+        return;
+      }
+      // 没有待审批：这句「同意/拒绝」当普通消息交给 pi，继续往下走
+      log("[msg] 审批类文本但无待审批，按普通消息处理");
     }
 
     // 内置指令
@@ -220,13 +268,22 @@ async function handleMessage(
       return;
     }
     if (cmd === "status") {
-      await replyTo(api, state, msg.openid, `状态: ${state.busy ? "处理中" : "空闲"}`);
+      await replyTo(
+        api,
+        state,
+        msg.openid,
+        [
+          `状态: ${state.busy ? "处理中" : "空闲"}`,
+          `自动同意: ${state.approver.autoAllowed ? "已开启（本会话有效）" : "未开启"}`,
+          `待审批: ${state.approver.pendingCount}`,
+        ].join("\n"),
+      );
       return;
     }
     if (cmd === "new") {
       state.replyBuffer.reset();
       state.approver.reset();
-      await replyTo(api, state, msg.openid, "已重置，下一条消息开启新对话。");
+      await replyTo(api, state, msg.openid, "已重置（含审批记忆/自动同意），下一条消息开启新对话。");
       return;
     }
 
