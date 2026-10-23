@@ -90,15 +90,21 @@ pi install ./pi-qqbot
 | `/name [名字]` | 查看或设置会话名 | `commands.allowSession` |
 | `/model [provider/model]` | 列出可用模型或切换 | `commands.allowSession` |
 | `/thinking [等级]` | 查看或设置思考等级 | `commands.allowSession` |
+| `/tree` | 列出会话树上的分支点（编号），回编号即跳转 | `commands.allowSession` |
+| `/fork` | 列出之前的用户消息（编号），回编号即从该处分叉 | `commands.allowSession` |
+| `/clone` | 在当前叶子位置复制整个会话 | `commands.allowSession` |
+| `/resume` | 列出本项目其他会话（编号），回编号即切换 | `commands.allowSession` |
 | `/quit` | 关掉主机上的 pi | `commands.allowQuit`（默认 **false**） |
 
 只能在主机执行（回执，不转发给模型）：`/settings`、`/hotkeys`、`/changelog`、`/trust`、`/login`、
-`/logout`、`/scoped-models`、`/llama`、`/tree`、`/fork`、`/clone`、`/resume`、`/import`、`/export`、
-`/share`、`/bug`、`/copy`、`/privacy`、`/handoff`。
+`/logout`、`/scoped-models`、`/llama`、`/import`、`/export`、`/share`、`/bug`、`/copy`、`/privacy`。
 
 约束：
 
-- 有任务在跑时，`/reload`、`/new`、`/compact`、`/quit` 会拒绝执行 —— 先发 `/cancel`。
+- 有任务在跑时，`/reload`、`/new`、`/compact`、`/quit`、`/tree`、`/fork`、`/clone`、`/resume` 会拒绝执行
+  —— 先发 `/cancel`。
+- 选择型命令（`/tree`、`/fork`、`/resume`）会回一个最多 10 项的编号列表，只对该用户有效、10 分钟内有效；
+  该用户下一条「纯数字」消息即执行选择，其它内容（或「取消」）则放弃。没有待选列表时，数字就是普通对话。
 - `/reload` 默认关闭：它会重启 bot，如果新代码加载失败，bot 会一直哑着，只能在主机上救。
   置 `commands.allowReload: true` 才启用。
 - 为什么要绕一层：pi 只对**扩展命令**执行派发（`prompt()` → `_tryExecuteExtensionCommand`），而

@@ -90,15 +90,23 @@ Any message that starts with `/` is routed before it can become a chat prompt:
 | `/name [name]` | get or set the session name | `commands.allowSession` |
 | `/model [provider/model]` | list available models or switch | `commands.allowSession` |
 | `/thinking [level]` | get or set the thinking level | `commands.allowSession` |
+| `/tree` | list branch points (numbered), answer with a number to jump there | `commands.allowSession` |
+| `/fork` | list earlier user messages (numbered), answer with a number to fork from it | `commands.allowSession` |
+| `/clone` | duplicate the current session at its current leaf | `commands.allowSession` |
+| `/resume` | list the project's other sessions (numbered), answer with a number to switch | `commands.allowSession` |
 | `/quit` | shuts the host pi down | `commands.allowQuit` (default **false**) |
 
 Host-only (answered, never forwarded to the model): `/settings`, `/hotkeys`, `/changelog`,
-`/trust`, `/login`, `/logout`, `/scoped-models`, `/llama`, `/tree`, `/fork`, `/clone`, `/resume`,
-`/import`, `/export`, `/share`, `/bug`, `/copy`, `/privacy`, `/handoff`.
+`/trust`, `/login`, `/logout`, `/scoped-models`, `/llama`, `/import`, `/export`, `/share`, `/bug`,
+`/copy`, `/privacy`.
 
 Guards:
 
-- `/reload`, `/new`, `/compact` and `/quit` refuse to run while a task is in progress — send `/cancel` first.
+- `/reload`, `/new`, `/compact`, `/quit`, `/tree`, `/fork`, `/clone` and `/resume` refuse to run while a task
+  is in progress — send `/cancel` first.
+- Selection commands (`/tree`, `/fork`, `/resume`) answer with a numbered list of at most 10 entries, scoped to
+  the user who asked and valid for 10 minutes. The next bare number from that user executes the choice; anything
+  else (or 「取消」) abandons it. A number without a pending list is ordinary chat.
 - `/reload` is off by default: it restarts the bot, and if the new code fails to load the bot stays
   down until someone fixes it on the host. Turn it on with `commands.allowReload: true`.
 - Why the indirection: pi only dispatches **extension** commands from a message

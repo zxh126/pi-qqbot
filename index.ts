@@ -14,7 +14,7 @@ import { AuthManager } from "./qq/auth";
 import { QQApi } from "./qq/api";
 import { createGatewayUrlFetcher, QQGateway, QQMessage } from "./qq/gateway";
 import { Approver } from "./approver";
-import { routeSlash, runBridge } from "./slash";
+import { parsePickIndex, pickerExpired, routeSlash, runBridge, type PickerState } from "./slash";
 import { ReplyBuffer } from "./stream-buffer";
 import { splitText } from "./util/chunk";
 
@@ -33,6 +33,10 @@ interface State {
   ctx: ExtensionContext | null;
   /** 最近一条 QQ 消息的发送者：桥接命令用它回执 */
   lastOpenid: string | null;
+  /** 待选择列表（/tree、/fork、/resume 发出后的编号等待状态） */
+  picker: PickerState | null;
+  /** 发出列表的 QQ 用户：只有他能回编号 */
+  pickerOwner: string | null;
   /** /qq 桥接命令的回执通道（每次收到 QQ 消息时刷新） */
   bridgeReply: ((text: string) => void) | null;
   /** 本轮已被用户取消：settle 时丢弃半截回复 */
@@ -53,6 +57,8 @@ export default function (pi: ExtensionAPI) {
     busy: false,
     ctx: null,
     lastOpenid: null,
+    picker: null,
+    pickerOwner: null,
     bridgeReply: null,
     cancelled: false,
   };
@@ -225,7 +231,7 @@ export default function (pi: ExtensionAPI) {
       const rest = (space === -1 ? "" : trimmed.slice(space + 1)).trim();
       const reply = (text: string) => state.bridgeReply?.(text);
       try {
-        await runBridge(sub, rest, ctx, pi, reply);
+        await runBridge(sub, rest, ctx, pi, reply, state);
       } catch (e) {
         log("[/qq] 桥接失败:", String(e));
         reply(`/${sub} 执行失败：${String(e).slice(0, 200)}`);
@@ -304,6 +310,37 @@ export async function handleMessage(
     }
     state.passiveRefs.set(msg.openid, { msgId: msg.msgId, receivedAt: Date.now() });
 
+    // 待选择的编号回复（/tree、/fork、/resume 之后）
+    if (state.picker) {
+      if (pickerExpired(state.picker)) {
+        state.picker = null;
+      } else if (state.picker.openid === msg.openid) {
+        const index = parsePickIndex(msg.content);
+        if (index !== null) {
+          if (state.busy) {
+            await replyTo(api, state, msg.openid, "当前有任务在跑，先发 /cancel 取消，再回编号。");
+            return;
+          }
+          if (index > state.picker.items.length) {
+            await replyTo(api, state, msg.openid, `编号 ${index} 超出范围（1-${state.picker.items.length}）。`);
+            return;
+          }
+          state.pickerOwner = msg.openid;
+          state.bridgeReply = (text: string) => {
+            void replyTo(api, state, msg.openid, text);
+          };
+          log("[cmd] 选择编号", index, "kind=", state.picker.kind);
+          pi.sendUserMessage(`/qq pick ${index}`, { expandPromptTemplates: true });
+          return;
+        }
+        if (/^(取消|算了|cancel)$/i.test(msg.content.trim())) {
+          state.picker = null;
+          await replyTo(api, state, msg.openid, "已放弃选择。");
+          return;
+        }
+      }
+    }
+
     // 取消指令优先于审批解析：「取消」不该被当成审批动作
     if (isCancelIntent(msg.content)) {
       await handleCancel(state, api, msg.openid);
@@ -312,6 +349,7 @@ export async function handleMessage(
 
     // 斜杠命令路由：pi 扩展命令 → 可接管的内置命令 → 仅主机可用的内置命令 → 普通文字
     state.lastOpenid = msg.openid;
+    state.pickerOwner = msg.openid;
     state.bridgeReply = (text: string) => {
       void replyTo(api, state, msg.openid, text);
     };
