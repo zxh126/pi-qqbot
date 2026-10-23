@@ -4,12 +4,28 @@ import path from "node:path";
 
 const LOG_PATH = path.join(os.homedir(), ".pi", "agent", "pi-qqbot.log");
 
-function ts() {
-  return new Date().toISOString();
+const pad = (value: number, width = 2): string =>
+  String(Math.trunc(Math.abs(value))).padStart(width, "0");
+
+/**
+ * 本地时间戳 + 时区偏移，例如 `2026-10-24T07:39:09.762+08:00`。
+ *
+ * 以前用 `toISOString()`（UTC），看日志要和文件 mtime、进程启动时间（都是本地）
+ * 来回换算，容易对不上；北京时间直接读即可，同时又保留偏移，跨时区不会歧义。
+ */
+export function timestamp(date = new Date()): string {
+  const offsetMinutes = -date.getTimezoneOffset(); // 东八区 = +480
+  const sign = offsetMinutes >= 0 ? "+" : "-";
+  const offset = `${sign}${pad(offsetMinutes / 60)}:${pad(offsetMinutes % 60)}`;
+  const local =
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    `T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}` +
+    `.${pad(date.getMilliseconds(), 3)}`;
+  return `${local}${offset}`;
 }
 
 export function log(...args: unknown[]) {
-  const line = `[${ts()}] ${args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ")}\n`;
+  const line = `[${timestamp()}] ${args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ")}\n`;
   try {
     fs.appendFileSync(LOG_PATH, line, "utf8");
   } catch {
