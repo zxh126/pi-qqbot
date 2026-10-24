@@ -59,6 +59,11 @@ function bridgeEnv({ writeReport = true, withUsageCommand = true } = {}) {
 	const entries = [];
 	const replies = [];
 	const sent = [];
+	// 与 pi-usage-report 的默认/缓存一致：无 settings 文件、有汇率缓存
+	fs.writeFileSync(
+		path.join(tmpHome, ".pi", "agent", "pi-usage-report-rate.json"),
+		JSON.stringify({ code: "CNY", rate: 6.688225, fetchedAt: Date.now() }),
+	);
 	const data = {
 		rangeLabel: "today",
 		from: "2026-10-23T16:00:00.000Z", // 本地 2026-10-24 00:00
@@ -165,11 +170,34 @@ test("桥接时新报告必须来自本次命令（不重复渲染旧 entry）",
 	assert.match(env.replies.at(-1), /没拿到用量报告/);
 });
 
-test("/qq usage rate 子命令给出 TUI 提示，不重跑命令", async () => {
+test("/qq usage rate 无参数：只读状态，不执行命令", async () => {
 	const env = bridgeEnv();
-	await runBridge("usage", "rate 7.1", env.ctx, env.pi, env.reply, { picker: null, pickerOwner: null });
+	await runBridge("usage", "rate", env.ctx, env.pi, env.reply, { picker: null, pickerOwner: null });
+	assert.equal(env.sent.length, 0, "查汇率不需要执行命令");
+	assert.match(env.replies.at(-1), /USD\/CNY = 6\.688225（cache/);
+});
+
+test("/qq usage rate 7.15：真的执行命令并读回确认", async () => {
+	const env = bridgeEnv();
+	// pi-usage-report 收到 /usage rate 时会写 settings，这里模拟该副作用
+	env.pi.sendUserMessage = async (text) => {
+		env.sent.push(text);
+		fs.writeFileSync(
+			path.join(tmpHome, ".pi", "agent", "pi-usage-report.json"),
+			JSON.stringify({ currency: "CNY", usdRate: 7.15, rateMode: "fixed" }),
+		);
+	};
+	await runBridge("usage", "rate 7.15", env.ctx, env.pi, env.reply, { picker: null, pickerOwner: null });
+	assert.deepEqual(env.sent, ["/usage rate 7.15"]);
+	assert.match(env.replies.at(-1), /已执行 \/usage rate 7\.15/);
+	assert.match(env.replies.at(-1), /USD\/CNY = 7\.15（fixed/);
+});
+
+test("/qq usage help：本地回帮助，不执行命令", async () => {
+	const env = bridgeEnv();
+	await runBridge("usage", "help", env.ctx, env.pi, env.reply, { picker: null, pickerOwner: null });
 	assert.equal(env.sent.length, 0);
-	assert.match(env.replies.at(-1), /只在主机 TUI 可见/);
+	assert.match(env.replies.at(-1), /\/usage today \| yesterday/);
 });
 
 test("没装 pi-usage-report 时桥接给出明确回执", async () => {

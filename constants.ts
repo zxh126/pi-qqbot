@@ -16,5 +16,7 @@ export const DISPATCH_RETRY_MS = 3000;
 export const CANCEL_SETTLE_GRACE_MS = 8000;
 
 const PI_DIR = path.join(os.homedir(), ".pi", "agent");
+/** pi 的 agent 目录（其他扩展也往里写东西，如 pi-usage-report） */
+export const PI_AGENT_DIR = PI_DIR;
 export const CONFIG_PATH = () => path.join(PI_DIR, "pi-qqbot.json");
 export const LOCK_PATH = (appId: string) => path.join(PI_DIR, `pi-qqbot-${appId}.lock`);
