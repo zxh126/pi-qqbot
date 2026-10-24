@@ -124,7 +124,8 @@ export interface RouteDeps {
 	 */
 	dispatch(text: string, options?: { runsTurn?: boolean }): DispatchResult;
 	/** answer the QQ user */
-	reply(text: string): Promise<void>;
+	/** 回用户一条消息（返回值忽略，允许实现返回是否送达） */
+	reply(text: string): Promise<unknown>;
 	busy: boolean;
 	cfg: CommandConfig;
 	log(message: string, ...rest: unknown[]): void;

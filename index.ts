@@ -18,6 +18,8 @@ import { createGatewayUrlFetcher, QQGateway, QQMessage } from "./qq/gateway";
 import { Approver } from "./approver";
 import { parsePickIndex, pickerExpired, routeSlash, runBridge, type PickerState } from "./slash";
 import { agoLabel, MessageQueue, previewText, type QueuedJob } from "./queue";
+import { ProgressTracker } from "./progress";
+import { redactSecrets } from "./redact";
 import { ReplyBuffer } from "./stream-buffer";
 import { splitText } from "./util/chunk";
 
@@ -52,6 +54,14 @@ interface State {
   runStarted: boolean;
   /** /cancel 之后等 agent_settled 的兜底定时器 */
   cancelTimer: ReturnType<typeof setTimeout> | null;
+  /** 任务进度摘要 */
+  progress: ProgressTracker;
+  /** 自动推送进度的定时器 */
+  progressTimer: ReturnType<typeof setInterval> | null;
+  /** 推送失败后暂停自动推送，直到用户主动询问 */
+  progressPaused: boolean;
+  /** 最终答案发送失败时缓存，下一条消息时补发 */
+  undelivered: { openid: string; text: string } | null;
 }
 
 /** 扩展运行所需的状态（导出只为测试用） */
@@ -77,6 +87,10 @@ export function createInitialState(): State {
     dispatching: false,
     runStarted: false,
     cancelTimer: null,
+    progress: new ProgressTracker(),
+    progressTimer: null,
+    progressPaused: false,
+    undelivered: null,
   };
 }
 
@@ -93,19 +107,46 @@ export default function (
     state.cancelled = false;
     state.runStarted = true;
     clearCancelTimer(state);
+    state.progress.start();
+    state.progressPaused = false;
+    startProgressTimer(pi, state);
   });
 
   // ---- 事件：累积 assistant 文本 ----
   pi.on("message_update", (event) => {
     const ev = event.assistantMessageEvent as any;
     if (ev?.type === "text_delta") {
-      state.replyBuffer.append(ev.delta ?? ev.text ?? "");
+      const delta = ev.delta ?? ev.text ?? "";
+      state.replyBuffer.append(delta);
+      state.progress.appendText(delta);
     }
+  });
+
+  // ---- 事件：进度统计（工具/轮次/用量）----
+  pi.on("tool_execution_start", (event) => {
+    const ev = event as any;
+    state.progress.toolStart(ev.toolCallId, ev.toolName, ev.args);
+  });
+
+  pi.on("tool_execution_end", (event) => {
+    const ev = event as any;
+    state.progress.toolEnd(ev.toolCallId, ev.toolName, ev.isError === true, ev.durationMs);
+  });
+
+  pi.on("turn_end", () => {
+    state.progress.turn();
+  });
+
+  pi.on("message_end", (event) => {
+    const message = (event as any).message;
+    if (message?.role === "assistant") state.progress.addUsage(message.usage);
   });
 
   // ---- 事件：run 结束，发回复，然后接着跑队列里的下一条 ----
   pi.on("agent_settled", async () => {
     clearCancelTimer(state);
+    stopProgressTimer(state);
+    state.progress.stop();
     const cancelled = state.cancelled;
     const text = state.replyBuffer.take();
     const openid = state.currentOpenid;
@@ -118,8 +159,17 @@ export default function (
       log("[reply] 本轮已被取消，丢弃半截回复（长度", text.length, "）");
     } else if (text && openid && state.api) {
       log("[reply] agent_settled，回复 openid=", openid, "text=", text.slice(0, 80));
+      let delivered = true;
       for (const chunk of splitText(text)) {
-        await state.api.sendC2C(openid, chunk).catch((e) => log("[reply] 发送失败:", String(e)));
+        await state.api.sendC2C(openid, chunk).catch((e) => {
+          delivered = false;
+          log("[reply] 发送失败:", String(e));
+        });
+      }
+      if (!delivered) {
+        // 配额耗尽等情况：缓存下来，用户下次发消息时补发
+        state.undelivered = { openid, text };
+        log("[reply] 最终答案发送失败，已缓存待补发（openid=", openid, "len=", text.length, "）");
       }
     }
     // 本轮结束：取队列里的下一条继续执行（不 await，避免卡住 settled 的派发阶段）
@@ -237,6 +287,7 @@ export default function (
   pi.on("session_shutdown", async () => {
     log("[shutdown] 清理资源");
     clearCancelTimer(state);
+    stopProgressTimer(state);
     const dropped = state.queue.clear();
     if (dropped.length > 0) log("[shutdown] 丢弃队列任务", dropped.length, "条");
     if (state.stopRetry) state.stopRetry();
@@ -476,6 +527,8 @@ async function handleCancel(
     return;
   }
 
+  stopProgressTimer(state);
+  state.progress.stop();
   state.cancelled = true;
   state.replyBuffer.reset();
   state.currentOpenid = null; // 被中止的 run 不再往 QQ 发半截回复
@@ -515,6 +568,18 @@ export async function handleMessage(
       return;
     }
     state.passiveRefs.set(msg.openid, { msgId: msg.msgId, receivedAt: Date.now() });
+
+    // 上一条最终答案没发出去（配额耗尽）：先补发
+    if (state.undelivered && state.undelivered.openid === msg.openid) {
+      const pending = state.undelivered;
+      state.undelivered = null;
+      log("[reply] 补发上一条未送达的回复，长度", pending.text.length);
+      const ok = await replyTo(api, state, msg.openid, `（上一条回复发送失败，补发如下）\n\n${pending.text}`);
+      if (!ok) {
+        state.undelivered = pending;
+        log("[reply] 补发仍然失败，继续保留");
+      }
+    }
 
     // 待选择的编号回复（/tree、/fork、/resume 之后）
     if (state.picker) {
@@ -667,16 +732,29 @@ export async function handleMessage(
       return;
     }
     if (cmd?.name === "status") {
+      const lines = [
+        `状态: ${state.busy ? "处理中（发送 /cancel 可中断）" : state.queue.size > 0 ? "空闲，但有排队任务待派发" : "空闲"}`,
+        `队列: ${state.queue.size} 条待执行${state.queue.size > 0 ? "（发 /queue 查看）" : ""}`,
+        `自动同意: ${state.approver.autoAllowed ? "已开启（本会话有效）" : "未开启"}`,
+        `待审批: ${state.approver.pendingCount}`,
+      ];
+      if (state.busy) {
+        const snapshot = state.progress.summary();
+        if (snapshot) lines.push("", snapshot);
+        // 用户主动问询：恢复自动推送
+        state.progressPaused = false;
+      }
+      await replyTo(api, state, msg.openid, lines.join("\n"));
+      return;
+    }
+    if (cmd?.name === "progress") {
+      const snapshot = state.progress.summary();
+      state.progressPaused = false;
       await replyTo(
         api,
         state,
         msg.openid,
-        [
-          `状态: ${state.busy ? "处理中（发送 /cancel 可中断）" : state.queue.size > 0 ? "空闲，但有排队任务待派发" : "空闲"}`,
-          `队列: ${state.queue.size} 条待执行${state.queue.size > 0 ? "（发 /queue 查看）" : ""}`,
-          `自动同意: ${state.approver.autoAllowed ? "已开启（本会话有效）" : "未开启"}`,
-          `待审批: ${state.approver.pendingCount}`,
-        ].join("\n"),
+        snapshot || (state.busy ? "当前任务刚启动，还没有可汇报的进度。" : "当前没有正在运行的任务。"),
       );
       return;
     }
@@ -693,6 +771,13 @@ export async function handleMessage(
 
     // 忙检查：单会话串行处理——忙碌时入队，当前任务结束后自动继续
     if (isBusy(state)) {
+      // 忙碌时问「进度」不该排队，直接回当前进度并恢复自动推送
+      if (RE_PROGRESS_QUERY.test(msg.content.trim())) {
+        const snapshot = state.progress.summary();
+        state.progressPaused = false;
+        await replyTo(api, state, msg.openid, snapshot || "任务刚启动，还没有可汇报的进度。");
+        return;
+      }
       await enqueueJob(api, state, msg.openid, msg.content);
       return;
     }
@@ -713,27 +798,80 @@ async function replyTo(
   openid: string,
   text: string,
   format: "text" | "markdown" = "text",
-) {
+): Promise<boolean> {
   const ref = state.passiveRefs.get(openid);
+  let delivered = true;
   for (const chunk of splitText(text)) {
     const usePassive = !!ref && Date.now() - ref.receivedAt < PASSIVE_WINDOW_MS;
     try {
       await api.sendC2C(openid, chunk, usePassive ? { msgId: ref.msgId, format } : { format });
       log("[reply] 已发送 (passive=", usePassive, "):", chunk.slice(0, 50));
     } catch (e) {
+      delivered = false;
       log("[reply] 发送失败:", String(e));
     }
   }
+  return delivered;
 }
 
-function parseCommand(text: string): { name: "reset" | "status" | "help" | "queue"; args: string } | null {
+/** 用户问进度的表达（忙碌时用来区分「排队」和「问进度」） */
+// 忙碌时判断「这是在问进度」：只认句首的明确表达，避免把「帮我加个进度条」这类任务误当问询
+const RE_PROGRESS_QUERY = new RegExp(
+  "^(?:" +
+    "\\/(?:progress|p|status)" +
+    "|(?:现在|当前|目前)?\\s*(?:的)?\\s*(?:progress|进度|进展)" +
+    "|跑到哪|怎么样了|到哪了|还在跑吗|好慢" +
+  ")",
+  "i",
+);
+
+function startProgressTimer(pi: ExtensionAPI, state: State) {
+  stopProgressTimer(state);
+  const cfg = state.cfg?.progress;
+  if (!cfg?.enabled) return;
+  const interval = Number.isFinite(cfg.intervalMs) && cfg.intervalMs >= 50 ? cfg.intervalMs : 15000;
+  const timer = setInterval(() => {
+    void pushProgress(state, "tick");
+  }, interval);
+  (timer as any).unref?.();
+  state.progressTimer = timer;
+  log("[progress] 自动进度推送已启动，间隔", interval, "ms");
+}
+
+function stopProgressTimer(state: State) {
+  if (state.progressTimer) {
+    clearInterval(state.progressTimer);
+    state.progressTimer = null;
+  }
+}
+
+/** 推一条进度摘要；失败就暂停自动推送（用户问一次即恢复） */
+async function pushProgress(state: State, reason: "tick" | "ask"): Promise<boolean> {
+  if (reason === "tick" && state.progressPaused) return false;
+  const api = state.api;
+  const openid = state.currentOpenid ?? state.lastOpenid;
+  if (!api || !openid || !state.busy || !state.progress.running) return false;
+  const text = state.progress.summary();
+  if (!text) return false;
+  const ok = await replyTo(api, state, openid, text);
+  if (!ok) {
+    state.progressPaused = true;
+    log("[progress] 推送失败（多半是配额），暂停自动进度推送，直到用户询问");
+  }
+  return ok;
+}
+
+function parseCommand(text: string): { name: "reset" | "status" | "help" | "queue" | "progress"; args: string } | null {
   // 注意：/new 现在属于 pi 的内置命令（由 slash 路由接管，真的开新会话），
   // 本地的「清缓冲/清审批记忆」改名为 /reset。
-  const m = /^\/(reset|status|help|queue|q)(?:\s+([\s\S]*))?$/i.exec(text.trim());
+  // 斜杠形式：全部内置指令；不带斜杠时只接受明确表达「进度」的词，避免把聊天里的 "p" / "status" 误判成命令
+  const m = /^\/(reset|status|help|queue|q|progress|p)(?:\s+([\s\S]*))?$/i.exec(text.trim())
+    ?? /^(progress|进度|进展)(?:\s+([\s\S]*))?$/i.exec(text.trim());
   if (!m) return null;
   const raw = m[1].toLowerCase();
+  const name = raw === "q" ? "queue" : raw === "p" || raw === "进度" || raw === "进展" ? "progress" : raw;
   return {
-    name: (raw === "q" ? "queue" : raw) as "reset" | "status" | "help" | "queue",
+    name: name as "reset" | "status" | "help" | "queue" | "progress",
     args: (m[2] ?? "").trim(),
   };
 }
@@ -778,17 +916,19 @@ async function handleQueueCommand(api: QQApi, state: State, openid: string, args
 /** 从 tool_call 事件提取可读摘要，让用户在 QQ 里看清要执行什么 */
 function summarizeTool(event: any): string {
   const input = event.input ?? {};
+  // 审批提示会发到 QQ：先脱敏再截断
+  const clip = (value: unknown) => redactSecrets(String(value ?? "")).slice(0, 200);
   switch (event.toolName) {
     case "bash":
     case "powershell":
-      return `${event.toolName}: ${String(input.command ?? "").slice(0, 200)}`;
+      return `${event.toolName}: ${clip(input.command)}`;
     case "write":
     case "edit":
     case "read":
-      return `${event.toolName}: ${String(input.path ?? input.file ?? input.filePath ?? "").slice(0, 200)}`;
+      return `${event.toolName}: ${clip(input.path ?? input.file ?? input.filePath)}`;
     case "grep":
-      return `${event.toolName}: ${String(input.pattern ?? "").slice(0, 200)}`;
+      return `${event.toolName}: ${clip(input.pattern)}`;
     default:
-      return `${event.toolName}: ${JSON.stringify(input).slice(0, 200)}`;
+      return `${event.toolName}: ${clip(JSON.stringify(input))}`;
   }
 }

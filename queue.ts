@@ -1,3 +1,5 @@
+import { redactSecrets } from "./redact";
+
 /**
  * QQ 侧任务队列。
  *
@@ -29,12 +31,12 @@ export type PushResult =
 	| { ok: false; reason: "full" };
 
 export const DEFAULT_QUEUE_MAX = 20;
-
 /** 单条预览的最大字符数 */
 const PREVIEW_MAX = 48;
 
 export function previewText(text: string, max = PREVIEW_MAX): string {
-	const flat = text.replace(/\s+/g, " ").trim();
+	// 预览会回显到 QQ 和日志：先脱敏
+	const flat = redactSecrets(text).replace(/\s+/g, " ").trim();
 	return flat.length > max ? `${flat.slice(0, max)}…` : flat || "(空消息)";
 }
 

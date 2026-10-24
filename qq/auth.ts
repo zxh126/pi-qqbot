@@ -20,7 +20,7 @@ export class AuthManager {
     });
     if (!res.ok) throw new Error(`getAppAccessToken failed: HTTP ${res.status}`);
     const data = (await res.json()) as any;
-    this.token = data.access_token;
+    this.token = String(data.access_token ?? "");
     this.expireAt = Date.now() + Number(data.expires_in) * 1000;
     return this.token;
   }

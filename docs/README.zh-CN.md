@@ -17,7 +17,9 @@
 | **单实例锁** | 只有一个 pi 进程作为宿主连接 QQ，其余待命，宿主退出后自动接管。 |
 | **中断正在运行的任务** | 发 `/cancel`（或「取消」/「停止」），当前任务立刻中断 —— QQ 回复、待审批工具调用、写到一半的回答、排队中的消息一并清理。 |
 | **斜杠命令路由** | 以 `/` 开头的 QQ 消息会先被路由：pi 的扩展命令、prompt 模板、`/skill:name` 交给 pi 派发；一部分 pi 内置命令（`/reload`、`/new`、`/compact`、`/session`、`/name`、`/model`、`/thinking`、`/quit`）由本扩展接管；只能在主机执行的内置命令直接回执，不会送给模型。 |
-| **内置指令** | `/status`、`/queue`、`/reset`、`/cancel`、`/help`。 |
+| **进度汇报** | 任务运行期间按 `progress.intervalMs`（默认 **15 秒**）推一条进度摘要（轮次、工具调用、正在跑的工具、token 用量）。随时发 `/progress`（别名 `/p`、「进度」）可立即获取；推送失败后自动推送静默，直到你再次问询。 |
+| **敏感信息脱敏** | 离开本机的文本先脱敏——进度摘要、审批提示、队列预览、日志文件：`Authorization` 头（含 QQ bot token）、`sk-…`/`ghp_…`/`npm_…`/`AKIA…`/JWT/PEM、`token=`/`password=`/`--api-key` 的值、URL 里的 `user:pass@`，以及超长高熵串。 |
+| **内置指令** | `/status`、`/queue`、`/progress`、`/reset`、`/cancel`、`/help`。 |
 
 ## 安装
 
@@ -63,6 +65,8 @@ pi install ./pi-qqbot
 | `commands` | 见下 | 斜杠命令路由开关：`passthrough`、`allowReload`、`allowQuit`、`allowSession` |
 | `queue.max` | `20` | 任务运行期间最多排队多少条；`0` = 关闭排队（忙碌时直接拒绍，回到旧行为） |
 | `queue.ack` | `true` | 排队消息开始执行时是否回执 QQ（入队回执总是会发） |
+| `progress.enabled` | `true` | 任务运行期间是否定期推送进度摘要 |
+| `progress.intervalMs` | `15000` | 推送间隔（可用环境变量 `PI_QQBOT_PROGRESS_MS` 覆盖，便于测试） |
 
 也可用环境变量 `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` 代替文件里的凭据。
 
@@ -75,6 +79,7 @@ pi install ./pi-qqbot
 | `/reset` | 重置：清空回复缓冲、审批记忆与自动同意开关（**不换会话**，换会话发 `/new`） |
 | `/status` | 查看忙闲状态、队列长度、自动同意状态、待审批数量 |
 | `/queue` | 查看队列（别名 `/q`）；`/queue clear` 清空，`/queue drop <编号>` 删一条 |
+| `/progress` | **立即获取当前进度摘要**并恢复自动推送（别名 `/p`、「进度」「进展」；忙碌时「到哪了」「怎么样了」这类问法同样生效） |
 | `/cancel` | **中断当前正在运行的任务**并清空队列（别名：`/stop`、`/abort`、「取消」、「停止」、「中止」、「终止」、「算了」） |
 | `/help` | 帮助 |
 
@@ -166,6 +171,26 @@ pi 的会话一次只跑一轮 agent run，所以串行调度由 bot 自己做�
 - 控制类指令**不排队**：审批回复、`/status`、`/queue`、`/reset`、`/help`、pi 内置命令与 `/cancel`
   都立即生效。
 - `/cancel` 会连队列一起清空（“取消”就是“都别做了”）；只想删一条请用 `/queue drop <编号>`。
+
+### 任务进度汇报
+
+任务运行期间，每 `progress.intervalMs`（默认 15 秒）推一条摘要到 QQ：
+
+```
+[进度 02:15] · 第 3 轮 · 工具 6 次（bash 4 / read 2）· 失败 1
+最近: bash "npm test" · 6.2s
+正在: 分析测试输出… · 12.3k tok
+```
+
+- 全部由本地事件拼出来（`tool_execution_*`、`turn_end`、`message_end`、`message_update`），
+  **不调用模型、不花 token**。
+- 工具参数先脱敏再截断，带凭据的命令不会明文出现在 QQ 里。
+- **配额感知**：一条用户消息只有 4 次被动回复额度，长任务迟早会用完。第一次发送失败就停掉本轮
+  的自动推送（不重试、不刷屏）；你发 `/progress`（或「进度」）即恢复。
+- **保护最终答案**：答案因配额发不出去时会被缓存，等你发下一条消息时以
+  `（上一条回复发送失败，补发如下）` 前缀补发。
+- `agent_settled` / `/cancel` / 会话关闭时定时器都会清掉。
+- 想彻底关掉：`progress.enabled: false`。
 
 ### 取消正在运行的任务
 

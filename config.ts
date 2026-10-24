@@ -17,6 +17,13 @@ export interface ApproveConfig {
   remember: boolean;
 }
 
+export interface ProgressConfig {
+  /** 是否自动推送进度摘要（默认开） */
+  enabled: boolean;
+  /** 推送间隔（毫秒，默认 15000；可用 PI_QQBOT_PROGRESS_MS 覆盖，便于测试） */
+  intervalMs: number;
+}
+
 export interface QQBotConfig {
   appId: string;
   appSecret: string;
@@ -30,6 +37,8 @@ export interface QQBotConfig {
   commands: CommandConfig;
   /** 忙碌时的消息队列 */
   queue: QueueConfig;
+  /** 任务进度摘要推送 */
+  progress: ProgressConfig;
 }
 
 export function loadConfig(): QQBotConfig | null {
@@ -63,6 +72,10 @@ export function loadConfig(): QQBotConfig | null {
     queue: {
       max: file.queue?.max ?? DEFAULT_QUEUE_MAX,
       ack: file.queue?.ack ?? true,
+    },
+    progress: {
+      enabled: file.progress?.enabled ?? true,
+      intervalMs: Number(process.env.PI_QQBOT_PROGRESS_MS ?? file.progress?.intervalMs ?? 15000),
     },
   };
 }

@@ -105,7 +105,7 @@ export class QQGateway {
     const ws = new WebSocket(url);
     this.ws = ws;
     ws.on("open", () => log("[gateway] WebSocket 已连接，等待 HELLO..."));
-    ws.on("message", (raw) => {
+    ws.on("message", (raw: any) => {
       let pkt: any;
       try {
         pkt = JSON.parse(raw.toString());
@@ -115,7 +115,7 @@ export class QQGateway {
       }
       this.handlePacket(pkt);
     });
-    ws.on("close", (code) => {
+    ws.on("close", (code: number) => {
       log("[gateway] WebSocket 关闭 code=", code);
       this.opts.disconnected();
       this.scheduleReconnect();

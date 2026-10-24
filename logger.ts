@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { redactSecrets } from "./redact";
 
 const LOG_PATH = path.join(os.homedir(), ".pi", "agent", "pi-qqbot.log");
 
@@ -25,7 +26,9 @@ export function timestamp(date = new Date()): string {
 }
 
 export function log(...args: unknown[]) {
-  const line = `[${timestamp()}] ${args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ")}\n`;
+  const body = args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ");
+  // 日志会留在磁盘上：落盘前统一脱敏（Authorization、token=、URL userinfo、私钥块等）
+  const line = `[${timestamp()}] ${redactSecrets(body)}\n`;
   try {
     fs.appendFileSync(LOG_PATH, line, "utf8");
   } catch {
