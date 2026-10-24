@@ -55,10 +55,12 @@ function routeEnv(commands = COMMANDS) {
 }
 
 /** 假 pi-usage-report：收到 /usage 时往 session 里写一条 usage-report custom entry */
-function bridgeEnv({ writeReport = true, withUsageCommand = true } = {}) {
+function bridgeEnv({ writeReport = true, withUsageCommand = true, sessionFile: filePath = undefined } = {}) {
 	const entries = [];
 	const replies = [];
 	const sent = [];
+	const sessionFilePath = filePath;
+	if (sessionFilePath) fs.writeFileSync(sessionFilePath, "");
 	// 与 pi-usage-report 的默认/缓存一致：无 settings 文件、有汇率缓存
 	fs.writeFileSync(
 		path.join(tmpHome, ".pi", "agent", "pi-usage-report-rate.json"),
@@ -90,12 +92,19 @@ function bridgeEnv({ writeReport = true, withUsageCommand = true } = {}) {
 		sendUserMessage: async (text) => {
 			sent.push(text);
 			if (writeReport) {
-				entries.push({ type: "custom", customType: "usage-report", id: `entry-${entries.length + 1}`, data });
+				const entry = {
+					type: "custom",
+					customType: "usage-report",
+					id: `entry-${entries.length + 1}`,
+					data: { ...data, generatedAt: new Date().toISOString() },
+				};
+				entries.push(entry);
+				if (sessionFilePath) fs.appendFileSync(sessionFilePath, `${JSON.stringify(entry)}\n`);
 			}
 		},
 	};
-	const ctx = { sessionManager: { getEntries: () => entries } };
-	return { entries, replies, sent, pi, ctx, reply: (text) => replies.push(text) };
+	const ctx = { sessionManager: { getEntries: () => entries, getSessionFile: () => sessionFilePath } };
+	return { entries, replies, sent, pi, ctx, report: data, reply: (text) => replies.push(text) };
 }
 
 test("/usage 改派为 /qq usage（用法不变）", async () => {
@@ -205,6 +214,35 @@ test("没装 pi-usage-report 时桥接给出明确回执", async () => {
 	await runBridge("usage", "today", env.ctx, env.pi, env.reply, { picker: null, pickerOwner: null });
 	assert.equal(env.sent.length, 0);
 	assert.match(env.replies.at(-1), /没有 \/usage 命令/);
+});
+
+test("getEntries 未反映新条目时，退回读会话文件仍能拿到报告（真实数据里 generatedAt 是数字时间戳）", async () => {
+	// 模拟真实情况：appendEntry 写进了会话文件，但命令上下文里的 getEntries 看不到
+	const sessionFilePath = path.join(tmpHome, "session.jsonl");
+	const env = bridgeEnv({ sessionFile: sessionFilePath });
+	const realEntries = env.entries;
+	env.ctx.sessionManager.getEntries = () => realEntries.slice(0, 0); // 视图永远是空的
+	// 真实 entry 的 data.generatedAt 是毫秒 number，不是 ISO 字符串
+	env.pi.sendUserMessage = async (text) => {
+		env.sent.push(text);
+		const entry = {
+			type: "custom",
+			customType: "usage-report",
+			id: "file-entry",
+			data: { ...(env.report ?? {}), generatedAt: Date.now() },
+			timestamp: new Date().toISOString(),
+		};
+		fs.appendFileSync(sessionFilePath, `${JSON.stringify(entry)}\n`);
+	};
+	// 先写一条旧的 usage-report，确认不会误取旧的
+	fs.appendFileSync(
+		sessionFilePath,
+		`${JSON.stringify({ type: "custom", customType: "usage-report", id: "old", data: { generatedAt: Date.now() - 3600_000, totals: { requests: 1 } } })}\n`,
+	);
+	await runBridge("usage", "today", env.ctx, env.pi, env.reply, { picker: null, pickerOwner: null });
+	const report = env.replies.at(-1);
+	assert.match(report, /用量统计：today/);
+	assert.match(report, /请求 789 次/);
 });
 
 let failed = 0;
