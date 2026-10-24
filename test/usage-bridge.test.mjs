@@ -209,6 +209,28 @@ test("/qq usage help：本地回帮助，不执行命令", async () => {
 	assert.match(env.replies.at(-1), /\/usage today \| yesterday/);
 });
 
+test("appendEntry 晚于 sendUserMessage resolve（150ms）时，轮询仍能拿到报告", async () => {
+	const env = bridgeEnv({ writeReport: false });
+	// 真实时序：promise 立即 resolve，entry 150ms 后才出现
+	env.pi.sendUserMessage = (text) => {
+		env.sent.push(text);
+		setTimeout(() => {
+			env.entries.push({
+				type: "custom",
+				customType: "usage-report",
+				id: "late-entry",
+				data: { ...env.report, generatedAt: Date.now() },
+			});
+		}, 150);
+		return Promise.resolve();
+	};
+	const started = Date.now();
+	await runBridge("usage", "today", env.ctx, env.pi, env.reply, { picker: null, pickerOwner: null });
+	const elapsed = Date.now() - started;
+	assert.match(env.replies.at(-1), /请求 789 次/, "轮询应该等到延迟出现的报告");
+	assert.ok(elapsed >= 100 && elapsed < 2000, `耗时应落在轮询窗口内，实际 ${elapsed}ms`);
+});
+
 test("没装 pi-usage-report 时桥接给出明确回执", async () => {
 	const env = bridgeEnv({ withUsageCommand: false });
 	await runBridge("usage", "today", env.ctx, env.pi, env.reply, { picker: null, pickerOwner: null });

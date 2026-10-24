@@ -382,6 +382,13 @@ export function pickerExpired(picker: PickerState | null): boolean {
 /** pi-usage-report 写入 session 的 custom entry 类型（耦合点，约定值） */
 const USAGE_ENTRY_TYPE = "usage-report";
 
+/**
+ * appendEntry 的写入比 `sendUserMessage` 的 resolve 晚（实测 promise 183ms 返回，
+ * entry 在之后 ~100ms 才出现在 getEntries 里），所以必须轮询而不是只读一次。
+ */
+const USAGE_WAIT_TIMEOUT_MS = 2000;
+const USAGE_POLL_INTERVAL_MS = 100;
+
 /** pi-usage-report 的配置/汇率缓存（读回来确认：命令真的生效了，而不是口头应下） */
 const USAGE_SETTINGS_FILE = "pi-usage-report.json";
 const USAGE_RATE_FILE = "pi-usage-report-rate.json";
@@ -483,7 +490,7 @@ function readUsageEntryFromFile(file: string | undefined, since: number): any | 
 			} catch {
 				continue;
 			}
-			if (entry?.type !== "custom" || entry?.customType !== USAGE_ENTRY_TYPE) continue;
+			if (!isUsageEntry(entry)) continue;
 			const when = entryTime(entry?.data?.generatedAt ?? entry?.timestamp);
 			return Number.isFinite(when) && when >= since ? entry : undefined;
 		}
@@ -502,6 +509,28 @@ function localStamp(value: unknown): string {
 	if (Number.isNaN(date.getTime())) return "?";
 	const pad = (n: number) => String(n).padStart(2, "0");
 	return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+const isUsageEntry = (entry: any): boolean =>
+	entry?.type === "custom" && entry?.customType === USAGE_ENTRY_TYPE;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * 等本次 /usage 写的报告出现：每 100ms 查一次 getEntries（最多 2s），
+ * 全程未命中再试一次会话文件（custom entry 可能很晚才落盘）。
+ */
+async function waitForUsageEntry(
+	ctx: any,
+	opts: { before: Set<unknown>; since: number; file?: string },
+): Promise<any | undefined> {
+	const deadline = Date.now() + USAGE_WAIT_TIMEOUT_MS;
+	while (Date.now() < deadline) {
+		const fresh = [...sessionEntries(ctx)].reverse().find((entry: any) => isUsageEntry(entry) && !opts.before.has(entry?.id));
+		if (fresh) return fresh;
+		await sleep(USAGE_POLL_INTERVAL_MS);
+	}
+	return readUsageEntryFromFile(opts.file, opts.since);
 }
 
 /** 把 pi-usage-report 的 ReportData 渲染成 QQ 可读的纯文本 */
@@ -687,12 +716,8 @@ export async function runBridge(
 				reply(`统计失败：${String((error as any)?.message ?? error).slice(0, 200)}`);
 				return;
 			}
-			// 先看 sessionManager 的增量，再退回读会话文件（appendEntry 可能还没同步到视图）
-			const entry =
-				[...sessionEntries(ctx)]
-					.reverse()
-					.find((e: any) => e?.type === "custom" && e?.customType === USAGE_ENTRY_TYPE && !before.has(e?.id)) ??
-				readUsageEntryFromFile(file, since);
+			// 先轮询 getEntries 的增量（appendEntry 晚于 await 返回），超时再退回读会话文件
+			const entry = await waitForUsageEntry(ctx, { before, since, file });
 			if (!entry) {
 				reply("没拿到用量报告：/usage 已执行但找不到报告数据（可重试一次；若反复出现请把 pi-qqbot.log 尾部发我）。");
 				return;
