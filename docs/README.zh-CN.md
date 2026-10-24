@@ -84,6 +84,7 @@ pi install ./pi-qqbot
 
 | # | 类型 | 行为 |
 |---|---|---|
+| 0 | 输出只走 `ctx.ui.*` 的扩展命令（`/usage`、`/cost`、`/mcp`、`/llama`） | `/usage`、`/cost` 会**桥接**（见下）把报告发回 QQ；`/mcp`、`/llama` 需要主机 TUI 的选择框/登录，直接回执说明，不再静默 |
 | 1 | pi 的**扩展命令**、prompt 模板、`/skill:name` | 以 `expandPromptTemplates: true` 派发给 pi，所以 `/usage`、`/cost` 或你自己注册的命令在 QQ 里也能用 |
 | 2 | 本桥接能接管的 pi 内置命令 | 用扩展 API 重新实现（见下表） |
 | 3 | 只能在 TUI 里跑的 pi 内置命令 | 回执「请在主机执行」，**不会**送进模型 |
@@ -106,6 +107,20 @@ pi install ./pi-qqbot
 
 只能在主机执行（回执，不转发给模型）：`/settings`、`/hotkeys`、`/changelog`、`/trust`、`/login`、
 `/logout`、`/scoped-models`、`/llama`、`/import`、`/export`、`/share`、`/bug`、`/copy`、`/privacy`。
+
+### 只往 TUI 打字的命令，现在会回到 QQ
+
+有些扩展命令从不往对话里输出，而是调 `ctx.ui.notify()`（配合 `pi.appendEntry()`）——只渲染在主机
+TUI/RPC 前端。在 QQ 里的表现就是「已派发，然后没下文」。桥接把这个洞堵上：
+
+| 命令 | 现在发生什么 |
+|---|---|
+| `/usage [范围]`、`/cost [范围]` | 改派为 `/qq usage <范围>`：桥接先重跑原 `/usage` 命令，再从 session 里读出新的 `customType: "usage-report"` 条目，渲染成文本回 QQ（请求数/总 token/缓存比/费用/按模型）。**用法不变**，照旧发 `/usage today` |
+| `/mcp`、`/llama` | 直接回执：它们需要主机 TUI 的选择框 / 浏览器登录，不会派发 |
+
+`/usage rate ...` 与 `/usage help` 会改汇率或打印帮助（只在 TUI 可见），桥接会明确告知。
+桥接与 [`pi-usage-report`](https://gitee.com/zxh126/pi-usage-report) 的唯一耦合是 `usage-report` 这个
+custom entry 类型名。
 
 约束：
 

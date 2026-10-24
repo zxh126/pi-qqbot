@@ -130,6 +130,26 @@ export interface RouteDeps {
 
 export type DispatchResult = "dispatched" | "queued" | "rejected";
 
+/**
+ * 输出只走 `ctx.ui.*`（TUI / RPC 通道）的扩展命令。
+ *
+ * 这类命令在 QQ 里发了不会有任何回复：它们的结果是通过 `ctx.ui.notify()` 渲染的，
+ * 而本桥接只把 assistant 文本（`message_update.text_delta`）转发到 QQ。
+ *
+ * - 带 `bridge`：改派 `/qq <bridge> <args>`，由桥接命令重新执行原命令并读 session 里
+ *   的 custom entry，自行渲染回 QQ（用户用法不变，仍发 `/usage today`）。
+ * - 不带 `bridge`：需要主机 TUI 的交互（选择框/浏览器登录），直接回执说清楚，不能沉默。
+ *
+ * 必须在 passthrough **之前**判断：这些命令确实在 `pi.getCommands()` 里，
+ * 一旦先走 passthrough 就会被派发到黑洞。
+ */
+export const UI_ONLY: Readonly<Record<string, { bridge?: string; hint: string }>> = {
+	usage: { bridge: "usage", hint: "用量统计会改走 /qq usage 桥接" },
+	cost: { bridge: "usage", hint: "用量统计会改走 /qq usage 桥接" },
+	mcp: { hint: "MCP 管理需要主机 TUI 的选择框与浏览器登录" },
+	llama: { hint: "本地 llama 管理需要主机 TUI" },
+};
+
 export type RouteResult = "dispatched" | "handled" | "text";
 
 const allowed = (cfg: CommandConfig, name: string): boolean => {
@@ -143,6 +163,19 @@ export async function routeSlash(deps: RouteDeps, text: string): Promise<RouteRe
 	const parsed = parseSlash(text);
 	if (!parsed) return "text";
 	const { name } = parsed;
+
+	// 0. 输出只走 TUI 通道的扩展命令：桥接或明确回执（必须早于 passthrough）
+	const uiOnly = UI_ONLY[name];
+	if (uiOnly && deps.listPiCommands().some((c) => c.name.toLowerCase() === name)) {
+		if (uiOnly.bridge) {
+			const bridge = `/qq ${uiOnly.bridge}${parsed.args ? ` ${parsed.args}` : ""}`;
+			deps.log("[cmd] 桥接 UI-only 命令:", parsed.raw.slice(0, 60), "->", bridge.slice(0, 60));
+			deps.dispatch(bridge);
+			return "dispatched";
+		}
+		await deps.reply(`/${name} ${uiOnly.hint}，QQ 侧无法执行。`);
+		return "handled";
+	}
 
 	// 1. pi extension commands, prompt templates and skill commands
 	if (deps.cfg.passthrough) {
@@ -344,6 +377,63 @@ export function pickerExpired(picker: PickerState | null): boolean {
 	return !picker || Date.now() - picker.createdAt > PICKER_TTL_MS;
 }
 
+/** pi-usage-report 写入 session 的 custom entry 类型（耦合点，约定值） */
+const USAGE_ENTRY_TYPE = "usage-report";
+
+function sessionEntries(ctx: any): any[] {
+	try {
+		return ctx?.sessionManager?.getEntries?.() ?? [];
+	} catch {
+		return [];
+	}
+}
+
+const intText = (value: unknown): string =>
+	typeof value === "number" && Number.isFinite(value) ? Math.round(value).toLocaleString("en-US") : "0";
+
+function localStamp(value: unknown): string {
+	if (typeof value !== "string") return "?";
+	const date = new Date(value);
+	if (Number.isNaN(date.getTime())) return "?";
+	const pad = (n: number) => String(n).padStart(2, "0");
+	return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** 把 pi-usage-report 的 ReportData 渲染成 QQ 可读的纯文本 */
+function formatUsage(data: any): string {
+	if (!data?.totals) return "用量报告为空。";
+	const t = data.totals;
+	const money = data.money ?? {};
+	const usd = Number(t.costUsd ?? 0);
+	const rate = typeof money.rate === "number" ? money.rate : null;
+	const symbol = money.symbol ?? "$";
+	const costText = rate !== null ? `${symbol}${(usd * rate).toFixed(2)}（USD ${usd.toFixed(4)}，汇率 ${rate}）` : `USD ${usd.toFixed(4)}（无汇率）`;
+	const totalTokens = Number(t.totalTokens ?? 0);
+	const cachePct = totalTokens > 0 ? ((Number(t.cacheRead ?? 0) / totalTokens) * 100).toFixed(1) : "0.0";
+	const lines = [
+		`用量统计：${data.rangeLabel ?? "?"}   ${localStamp(data.from)} → ${localStamp(data.to)}`,
+		`请求 ${intText(t.requests)} 次   合计 ${formatTokens(totalTokens)} tokens   费用 ${costText}`,
+		`输入 ${intText(t.input)}   输出 ${intText(t.output)}   缓存读 ${intText(t.cacheRead)}（${cachePct}%）`,
+		`缓存写 ${intText(t.cacheWrite)}   推理 ${intText(t.reasoning)}`,
+	];
+	const models: any[] = Array.isArray(data.byModel) ? data.byModel : [];
+	if (models.length > 0) {
+		lines.push("按模型：");
+		for (const row of models.slice(0, 5)) {
+			const bucket = row?.bucket ?? {};
+			const rowUsd = Number(bucket.costUsd ?? 0);
+			const rowCost = rate !== null ? `${symbol}${(rowUsd * rate).toFixed(2)}` : `USD ${rowUsd.toFixed(4)}`;
+			lines.push(
+				`  ${row?.model ?? "unknown"}  ${intText(bucket.requests)} 次  ${formatTokens(Number(bucket.totalTokens ?? 0))} tokens  ${rowCost}`,
+			);
+		}
+	}
+	const sessions: any[] = Array.isArray(data.bySession) ? data.bySession : [];
+	if (sessions.length > 1) lines.push(`会话数：${sessions.length} 个`);
+	if (t.unpriced) lines.push(`注：${intText(t.unpriced)} 次请求没有计价。`);
+	return lines.join("\n");
+}
+
 /**
  * Body of the `/qq` bridge command: pi hands it a fresh `ExtensionCommandContext`,
  * which is the only place `reload()`, `newSession()`, `fork()`, `navigateTree()` and
@@ -442,6 +532,38 @@ export async function runBridge(
 			}
 			reply("正在当前叶子位置复制会话…");
 			await ctx.fork(leaf, { position: "at" });
+			return;
+		}
+		case "usage": {
+			// /qq usage [...]：重跑原 /usage 命令，再从 session 里读回它写的 custom entry
+			if (first === "rate" || first === "help" || first === "?") {
+				reply(
+					`/usage ${arg} 会修改汇率或打印帮助，那些输出只在主机 TUI 可见；\n发 /usage today|week|month|all|7d 可在 QQ 里看统计。`,
+				);
+				return;
+			}
+			const commands = (pi?.getCommands?.() ?? []) as { name: string }[];
+			if (!commands.some((c) => ["usage", "cost"].includes(String(c.name).toLowerCase()))) {
+				reply("主机上没有 /usage 命令（需要安装 pi-usage-report），无法统计。");
+				return;
+			}
+			const command = `/usage${arg ? ` ${arg}` : ""}`;
+			const before = new Set(sessionEntries(ctx).map((entry: any) => entry?.id));
+			reply(`正在统计用量（${command}）…`);
+			try {
+				await pi.sendUserMessage(command, { expandPromptTemplates: true });
+			} catch (error) {
+				reply(`统计失败：${String((error as any)?.message ?? error).slice(0, 200)}`);
+				return;
+			}
+			const entry = [...sessionEntries(ctx)]
+				.reverse()
+				.find((e: any) => e?.type === "custom" && e?.customType === USAGE_ENTRY_TYPE && !before.has(e?.id));
+			if (!entry) {
+				reply("没拿到用量报告（命令没有产出数据）。");
+				return;
+			}
+			reply(formatUsage(entry.data));
 			return;
 		}
 		case "session": {

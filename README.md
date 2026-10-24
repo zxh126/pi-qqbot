@@ -84,6 +84,7 @@ Any message that starts with `/` is routed before it can become a chat prompt:
 
 | # | Kind | Behaviour |
 |---|---|---|
+| 0 | extension commands whose output only goes to `ctx.ui.*` (`/usage`, `/cost`, `/mcp`, `/llama`) | `/usage` and `/cost` are **bridged** (see below) so the report comes back to QQ; `/mcp` and `/llama` need host-TUI dialogs and are answered with an explanation instead of being silently swallowed |
 | 1 | pi **extension commands**, prompt templates, `/skill:name` | dispatched to pi with `expandPromptTemplates: true`, so things like `/usage`, `/cost` or your own commands work from QQ |
 | 2 | pi built-ins this bridge can take over | re-implemented through the extension API (table below) |
 | 3 | pi built-ins that only exist in the TUI | answered with "run it on the host", never sent to the model |
@@ -107,6 +108,21 @@ Any message that starts with `/` is routed before it can become a chat prompt:
 Host-only (answered, never forwarded to the model): `/settings`, `/hotkeys`, `/changelog`,
 `/trust`, `/login`, `/logout`, `/scoped-models`, `/llama`, `/import`, `/export`, `/share`, `/bug`,
 `/copy`, `/privacy`.
+
+### TUI-only commands come back to QQ
+
+Some extension commands never print into the conversation — they call `ctx.ui.notify()` (and
+`pi.appendEntry()`), which only renders on the host TUI/RPC front end. In QQ that showed up as
+"dispatched, then silence". The bridge closes that hole:
+
+| Command | What happens |
+|---|---|
+| `/usage [range]`, `/cost [range]` | re-dispatched as `/qq usage <range>`: the bridge runs the original `/usage` command, then reads the fresh `customType: "usage-report"` entry from the session and renders it as text (requests, tokens, cache ratio, cost, per-model). **Usage unchanged** — keep sending `/usage today`. |
+| `/mcp`, `/llama` | answered: they need host-TUI selection dialogs / browser login, so nothing is dispatched |
+
+`/usage rate ...` and `/usage help` change settings or print help on the TUI; the bridge tells you
+that instead of silently doing nothing. The `usage-report` entry type is the only coupling point with
+[`pi-usage-report`](https://gitee.com/zxh126/pi-usage-report).
 
 Guards:
 

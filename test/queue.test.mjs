@@ -46,7 +46,8 @@ function createFakePi() {
     registerCommand() {},
     getCommands() {
       return [
-        { name: "usage", source: "extension" },
+        // 不用 /usage：它属于 UI_ONLY 桥接（见 usage-bridge.test.mjs），这里要测的是普通扩展命令
+        { name: "mycmd", source: "extension" },
         { name: "tpl", source: "prompt" },
       ];
     },
@@ -350,9 +351,9 @@ test("提示模板/skill 命令在忙碌时排队，扩展命令直接执行", a
   await env.say("长任务");
   const before = env.dispatchedTexts().length;
 
-  await env.say("/usage");
+  await env.say("/mycmd");
   assert.equal(env.dispatchedTexts().length, before + 1, "扩展命令（source=extension）应该直接派发");
-  assert.equal(env.dispatchedTexts().at(-1), "/usage");
+  assert.equal(env.dispatchedTexts().at(-1), "/mycmd");
   assert.equal(state.queue.size, 0);
   assert.equal(state.busy, true, "扩展命令不该改动当前任务状态");
 
