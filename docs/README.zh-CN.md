@@ -19,6 +19,7 @@
 | **斜杠命令路由** | 以 `/` 开头的 QQ 消息会先被路由：pi 的扩展命令、prompt 模板、`/skill:name` 交给 pi 派发；一部分 pi 内置命令（`/reload`、`/new`、`/compact`、`/session`、`/name`、`/model`、`/thinking`、`/quit`）由本扩展接管；只能在主机执行的内置命令直接回执，不会送给模型。 |
 | **进度汇报** | 任务运行期间按 `progress.intervalMs`（默认 **15 秒**）推一条进度摘要（轮次、工具调用、正在跑的工具、token 用量）。随时发 `/progress`（别名 `/p`、「进度」）可立即获取；`/progress off` 在本会话内暂停自动汇报，`/progress on` 恢复。推送失败后自动推送静默，直到你再次问询。 |
 | **敏感信息脱敏** | 离开本机的文本先脱敏——进度摘要、审批提示、队列预览、日志文件：`Authorization` 头（含 QQ bot token）、`sk-…`/`ghp_…`/`npm_…`/`AKIA…`/JWT/PEM、`token=`/`password=`/`--api-key` 的值、URL 里的 `user:pass@`，以及超长高熵串。 |
+| **多 bot 同机** | 一份配置里写多个 QQ bot（`qqbots: [...]`，详见 [accounts.md](./accounts.md)），同一台机器上每个 pi 进程按配置顺序接入第一个未上线的 bot；全部在线则待命、每 5 秒重扫，有人退出就接管。别人只是 `/reload` 临时释放的 bot 不会被抢（留 20 秒预约窗口）。接入/接管时会告知当前 bot 名称与工作目录。 |
 | **内置指令** | `/status`、`/queue`、`/progress`、`/reset`、`/cancel`、`/help`。 |
 
 ## 安装
@@ -68,7 +69,22 @@ pi install ./pi-qqbot
 | `progress.enabled` | `true` | 任务运行期间是否定期推送进度摘要（会话启动时读取，改完需 `/new` 或重启；运行时用 `/progress off`） |
 | `progress.intervalMs` | `15000` | 推送间隔（可用环境变量 `PI_QQBOT_PROGRESS_MS` 覆盖，便于测试） |
 
-也可用环境变量 `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` 代替文件里的凭据。
+也可用环境变量 `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` 代替文件里的凭据（仅单 bot 场景）。
+
+### 多个 bot（2.0）
+
+```jsonc
+{
+  "qqbots": [
+    { "name": "work", "appId": "1903340143", "appSecret": "…", "sandbox": true },
+    { "name": "home", "appId": "1020123456", "appSecret": "…" }
+  ],
+  "queue": { "max": 20, "ack": true }   // 这里仍是全局默认，qqbots 内可逐键覆盖
+}
+```
+
+多个 pi 进程按配置顺序各自接入一个未上线的 bot，抢不到的待命并每 5 秒重扫；
+`PI_QQBOT_ACCOUNT=<name|appId>` 可以钉住某个 bot，不走自动抢占。细节见 [accounts.md](./accounts.md)。
 
 ## 使用
 
@@ -77,7 +93,7 @@ pi install ./pi-qqbot
 | 指令 | 说明 |
 |---|---|
 | `/reset` | 重置：清空回复缓冲、审批记忆与自动同意开关（**不换会话**，换会话发 `/new`） |
-| `/status` | 查看忙闲状态、队列长度、自动同意状态、待审批数量、自动汇报模式 |
+| `/status` | 查看本进程服务的 bot（名称 + 工作目录）、忙闲状态、队列长度、自动同意状态、待审批数量、自动汇报模式 |
 | `/queue` | 查看队列（别名 `/q`）；`/queue clear` 清空，`/queue drop <编号>` 删一条 |
 | `/progress` | **立即获取当前进度摘要**（别名 `/p`、「进度」「当前进度」「进展」；忙碌时「到哪了」「怎么样了」这类问法同样生效）。手动暂停期间**问一次只回一次**，要重新打开定时汇报需发 `/progress on` 或「恢复汇报」；若只是配额静默，问一次即恢复 |
 | `/progress off` | **在本会话内暂停自动进度汇报**（别名：`pause`、`stop`、`暂停`、「暂停汇报」、「关闭汇报」）。手动 `/progress` 仍可看一次，但不再解除暂停 |
@@ -245,8 +261,10 @@ pi 的会话一次只跑一轮 agent run，所以串行调度由 bot 自己做�
 QQ 网关对同一 bot 只保留一个活跃连接。插件用 `proper-lockfile` 文件锁（`~/.pi/agent/pi-qqbot-<appId>.lock`）：
 
 - 抢到锁的进程 = 宿主，连接 QQ；
-- 其余进程待命，每 5 秒重试；
-- 宿主退出或崩溃（30 秒心跳超时）后，待命进程自动接管。
+- 其余进程待命，每 5 秒重扫，**列表里任何一个空闲的 bot** 都能抢；
+- 宿主退出或崩溃（30 秒心跳超时）后，待命进程自动接管；
+- 只是重建会话（`/reload`、`/new`、`/fork`、`/resume`）的宿主会在锁旁留 20 秒预约，别人不会趁空抢走；
+- 上一位持有者的 pid 与工作目录记在 `~/.pi/agent/pi-qqbot-<appId>.owner.json`，用来提示「换进程接管」以及新实例的工作目录。
 
 ## 前置条件
 
@@ -256,11 +274,11 @@ QQ 网关对同一 bot 只保留一个活跃连接。插件用 `proper-lockfile`
 
 ## 日志
 
-调试日志写入 `~/.pi/agent/pi-qqbot.log`。每行开头是**本地时间 + 时区偏移**（如 `[2026-10-24T07:39:09.762+08:00]`），和文件 mtime、进程启动时间直接对得上，不需要再拿 UTC 换算。
+调试日志写入 `~/.pi/agent/pi-qqbot-<name>.log`（按 bot 分文件，同机多进程不交错）；单 bot 旧格式仍写 `pi-qqbot.log`。每行开头是**本地时间 + 时区偏移**（如 `[2026-10-24T07:39:09.762+08:00]`），和文件 mtime、进程启动时间直接对得上，不需要再拿 UTC 换算。
 
 ## 变更日志
 
-见 [CHANGELOG.md](../CHANGELOG.md)：每个版本改了什么、为什么改。进度汇报的暂停/恢复（`/progress off` / `on`）在 **1.5.0** 加入。
+见 [CHANGELOG.md](../CHANGELOG.md)：每个版本改了什么、为什么改。进度汇报的暂停/恢复（`/progress off` / `on`）在 **1.5.0** 加入；多 bot 自动抢占在 **2.0.0**。
 
 ## License
 

@@ -1,0 +1,248 @@
+/**
+ * 抢占 / 换进程 / 「不抢别人 reload 中临时释放的 bot」测试。
+ *
+ * 用真 lockfile + 真子进程（不同 pid、不同 cwd）来验，因为这几条行为的全部意义
+ * 就在于「多进程之间」；单进程里 mock 掉 pid 什么也证明不了。
+ *
+ * 运行：node test/lock.test.mjs
+ */
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+
+const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-qqbot-lock-test-"));
+const agentDir = path.join(tmpHome, ".pi", "agent");
+fs.mkdirSync(agentDir, { recursive: true });
+
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const jitiPath = new URL("../node_modules/jiti/lib/jiti.mjs", import.meta.url).href;
+const lockTs = fileURLToPath(new URL("../lock.ts", import.meta.url));
+
+const { createJiti } = await import(jitiPath);
+const jiti = createJiti(import.meta.url, { interopDefault: true });
+const lockModule = await jiti.import(lockTs);
+
+// ---- 子进程 worker：抢锁 → 打印结果 → 按 payload 决定保持/释放 ----------
+const workerPath = path.join(tmpHome, "worker.mjs");
+fs.writeFileSync(
+	workerPath,
+	`
+const { createJiti } = await import(process.argv[2]);
+const jiti = createJiti(import.meta.url, { interopDefault: true });
+const lock = await jiti.import(process.argv[3]);
+const payload = JSON.parse(process.env.WORKER_PAYLOAD);
+
+const result = await lock.claimAny(payload.accounts, { preferredAppId: payload.preferred ?? null });
+const out = {
+  pid: process.pid,
+  cwd: process.cwd(),
+  claim: result.claim
+    ? {
+        name: result.claim.name,
+        appId: result.claim.appId,
+        takeover: result.claim.takeover,
+        reclaimed: result.claim.reclaimed,
+        prevPid: result.claim.previous?.pid ?? null,
+        prevCwd: result.claim.previous?.cwd ?? null,
+      }
+    : null,
+  skipped: result.skipped.map((s) => ({ name: s.name, reason: s.reason, ownerPid: s.owner?.pid ?? null })),
+};
+console.log(JSON.stringify(out));
+
+if (result.claim) {
+  if (payload.reserveReason) {
+    lock.reserveBeforeRelease(
+      { name: result.claim.name, appId: result.claim.appId },
+      payload.reserveReason,
+      Date.now(),
+      payload.reserveMs ?? 20000,
+    );
+  }
+  if (payload.holdMs) await new Promise((r) => setTimeout(r, payload.holdMs));
+  await result.claim.release();
+}
+process.exit(0);
+`,
+	"utf8",
+);
+
+const cwdA = path.join(tmpHome, "repo-A");
+const cwdB = path.join(tmpHome, "repo-B");
+for (const dir of [cwdA, cwdB]) fs.mkdirSync(dir, { recursive: true });
+
+/** 起一个真子进程去抢锁，返回它的输出 */
+function runWorker(payload, cwd = cwdA) {
+	return new Promise((resolve, reject) => {
+		const child = spawn(process.execPath, [workerPath, jitiPath, lockTs], {
+			cwd,
+			env: {
+				...process.env,
+				HOME: tmpHome,
+				USERPROFILE: tmpHome,
+				WORKER_PAYLOAD: JSON.stringify(payload),
+			},
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		let out = "";
+		let err = "";
+		child.stdout.on("data", (d) => (out += d.toString()));
+		child.stderr.on("data", (d) => (err += d.toString()));
+		const timer = setTimeout(() => {
+			child.kill();
+			reject(new Error(`worker timeout\nout=${out}\nerr=${err}`));
+		}, 20000);
+		child.on("exit", () => {
+			clearTimeout(timer);
+			try {
+				resolve(JSON.parse(out.trim().split("\n").filter(Boolean).at(-1)));
+			} catch {
+				reject(new Error(`worker 输出无法解析: out=${out} err=${err}`));
+			}
+		});
+	});
+}
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const tests = [];
+const test = (name, fn) => tests.push({ name, fn });
+
+// ---------------------------------------------------------------------------
+
+test("两个进程抢两个 bot：按顺序一一对应，互不重复", async () => {
+	const accounts = [
+		{ name: "bot1", appId: "900001" },
+		{ name: "bot2", appId: "900002" },
+	];
+	// 先让 A 拿住 bot1（holdMs）再放 B 进来；否则 A 试完就释放，B 自然也能拿到 bot1（那是正常行为）
+	const holder = runWorker({ accounts, holdMs: 2000 });
+	await wait(900);
+	const b = await runWorker({ accounts }, cwdB);
+	const a = await holder;
+	assert.equal(a.claim.name, "bot1", "先来的拿列表里第一个");
+	assert.equal(b.claim.name, "bot2", "后来的应拿下一个空闲 bot，不能重复接入同一个");
+	assert.ok(!a.claim.takeover && !b.claim.takeover, "首次接入不算换进程");
+	assert.equal(a.claim.prevPid, null);
+});
+
+test("同一个工作目录里的两个进程也能各接一个 bot（目录不参与分配）", async () => {
+	// 目录只是 pi 的工作区（里面可能有多个项目），与 bot 无绑定：
+	// 同一 cwd 起两个 pi，仍然按配置顺序一人一个 bot。
+	const accounts = [
+		{ name: "bot1", appId: "900071" },
+		{ name: "bot2", appId: "900072" },
+	];
+	const holder = runWorker({ accounts, holdMs: 2000 }, cwdA);
+	await wait(900);
+	const second = await runWorker({ accounts }, cwdA); // 故意用同一个 cwd
+	const first = await holder;
+
+	assert.equal(first.cwd.toLowerCase(), second.cwd.toLowerCase(), "两个进程应在同一目录");
+	assert.equal(first.claim.name, "bot1");
+	assert.equal(second.claim.name, "bot2", "同一目录下仍应拿到不同的 bot");
+});
+
+test("三个进程两个 bot：第三个拿不到（全上线就忽略），且报告 online", async () => {
+	const accounts = [
+		{ name: "bot1", appId: "900011" },
+		{ name: "bot2", appId: "900012" },
+	];
+	const holders = [runWorker({ accounts, holdMs: 2500 }), runWorker({ accounts, holdMs: 2500 }, cwdB)];
+	await wait(1200); // 等两个 holder 抢完
+	const third = await runWorker({ accounts });
+	assert.equal(third.claim, null, "第三个进程不应接入任何 bot");
+	assert.deepEqual(
+		third.skipped.map((s) => s.reason),
+		["online", "online"],
+	);
+	await Promise.all(holders);
+});
+
+test("进程退出后再起：接管同一 bot，并带上一位持有者的 pid/cwd", async () => {
+	const accounts = [{ name: "solo", appId: "900021" }];
+	const first = await runWorker({ accounts });
+	assert.equal(first.claim.name, "solo");
+
+	const second = await runWorker({ accounts }, cwdB);
+	assert.equal(second.claim.name, "solo");
+	assert.equal(second.claim.takeover, true, "不同 pid → 换进程接管");
+	assert.equal(second.claim.prevPid, first.pid);
+	assert.equal(second.claim.prevCwd, cwdA, "应能拿到上一位持有者的工作目录");
+	assert.equal(second.cwd.toLowerCase().endsWith("repo-b"), true);
+});
+
+test("别人 reload 临时释放（预约窗口内）→ 不许抢占，报告 reserved", async () => {
+	const accounts = [{ name: "reloading", appId: "900031" }];
+	const reloader = await runWorker({ accounts, reserveReason: "reload", reserveMs: 5000 });
+	assert.equal(reloader.claim.name, "reloading");
+
+	const other = await runWorker({ accounts }, cwdB);
+	assert.equal(other.claim, null, "预约窗口内不许抢");
+	assert.deepEqual(other.skipped.map((s) => s.reason), ["reserved"]);
+	assert.equal(other.skipped[0].ownerPid, reloader.pid);
+});
+
+test("预约过期后可以接管（换进程提示资料齐全）", async () => {
+	const accounts = [{ name: "lapsed", appId: "900041" }];
+	await runWorker({ accounts, reserveReason: "reload", reserveMs: 300 });
+	await wait(600);
+	const next = await runWorker({ accounts }, cwdB);
+	assert.equal(next.claim.name, "lapsed");
+	assert.equal(next.claim.takeover, true);
+	assert.equal(next.claim.prevCwd, cwdA);
+});
+
+test("同 pid（/reload 重新接入）：拿回自己的 bot，不算接管、不改提示", async () => {
+	process.env.HOME = tmpHome;
+	process.env.USERPROFILE = tmpHome;
+	const lock = lockModule;
+	const accounts = [{ name: "mine", appId: "900051" }];
+
+	const first = await lock.claimAny(accounts, { preferredAppId: "900051" });
+	assert.ok(first.claim, "首次应抢到");
+	lock.reserveBeforeRelease({ name: "mine", appId: "900051" }, "reload", Date.now(), 5000);
+	await first.claim.release();
+
+	const again = await lock.claimAny(accounts, { preferredAppId: "900051" });
+	assert.ok(again.claim, "同一进程重载后应拿回自己的 bot");
+	assert.equal(again.claim.reclaimed, true, "同 pid → reclaimed");
+	assert.equal(again.claim.takeover, false, "同 pid 不算换进程");
+	await again.claim.release();
+});
+
+test("preferredAppId 优先：列表里靠后的 bot 也能被自己拿回", async () => {
+	process.env.HOME = tmpHome;
+	process.env.USERPROFILE = tmpHome;
+	const lock = lockModule;
+	const accounts = [
+		{ name: "first", appId: "900061" },
+		{ name: "second", appId: "900062" },
+	];
+	const claim = await lock.claimAny(accounts, { preferredAppId: "900062" });
+	assert.ok(claim.claim);
+	assert.equal(claim.claim.name, "second", "preferred 应被提到最前");
+	await claim.claim.release();
+});
+
+// ---------------------------------------------------------------------------
+
+let failed = 0;
+for (const { name, fn } of tests) {
+	try {
+		await fn();
+		console.log(`  ok  ${name}`);
+	} catch (error) {
+		failed += 1;
+		console.error(`  FAIL ${name}`);
+		console.error(error);
+	}
+}
+
+fs.rmSync(tmpHome, { recursive: true, force: true });
+
+console.log(`\n${tests.length - failed}/${tests.length} passed`);
+if (failed > 0) process.exit(1);

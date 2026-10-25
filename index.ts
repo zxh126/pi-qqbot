@@ -1,17 +1,16 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { loadConfig, QQBotConfig } from "./config";
+import { loadAccounts, pinnedAccountName, type QQBotAccount, type QQBotConfig } from "./config";
 import {
   REST_BASE_PROD,
   REST_BASE_SANDBOX,
   INTENT_GROUP_AND_C2C,
   PASSIVE_WINDOW_MS,
   APPROVAL_TIMEOUT_MS,
-  LOCK_PATH,
   DISPATCH_RETRY_MS,
   CANCEL_SETTLE_GRACE_MS,
 } from "./constants";
-import { log } from "./logger";
-import { tryAcquireLock, startLockRetry } from "./lock";
+import { log, configureLog } from "./logger";
+import { claimAny, startClaimRetry, reserveBeforeRelease, readOwner, type Claim } from "./lock";
 import { AuthManager } from "./qq/auth";
 import { QQApi } from "./qq/api";
 import { createGatewayUrlFetcher, QQGateway, QQMessage } from "./qq/gateway";
@@ -25,6 +24,12 @@ import { splitText } from "./util/chunk";
 
 interface State {
   cfg: QQBotConfig | null;
+  /** 本进程当前服务的 QQ bot（自动抢占的结果）；未接入则为 null */
+  account: { name: string; appId: string } | null;
+  /** 本进程的候选 bot（按配置顺序），待命时用它重扫 */
+  candidates: { name: string; appId: string }[];
+  /** 首条回执前缀（接入成功 / 换进程接管时告知用户当前 bot 与工作目录） */
+  claimNote: string | null;
   api: QQApi | null;
   approver: Approver;
   gateway: QQGateway | null;
@@ -94,13 +99,22 @@ export function createInitialState(): State {
     progressPaused: false,
     progressMuted: false,
     undelivered: null,
+    account: null,
+    candidates: [],
+    claimNote: null,
   };
 }
 
 export default function (
   pi: ExtensionAPI,
   /** 仅测试用：注入状态，让事件处理器与 handleMessage 共享同一份状态 */
-  options?: { state?: State },
+  options?: {
+    state?: State;
+    /** 仅测试用：不真连 QQ 网关（避免单测打网络），其余流程（抢锁/身份/提示）照常 */
+    disableGateway?: boolean;
+    /** 仅测试用：替换「抢到锁后验凭据」的实现（默认真的去换 access_token） */
+    verifyCredentials?: (account: QQBotAccount) => Promise<AuthManager>;
+  },
 ) {
   const state: State = options?.state ?? createInitialState();
 
@@ -235,69 +249,205 @@ export default function (
     return { block: true, reason: `QQ 用户拒绝了 ${summary}` };
   });
 
-  // ---- 事件：session_start 抢锁 + 启动网关 ----
-  pi.on("session_start", async () => {
-    const cfg = loadConfig();
-    if (!cfg) {
-      log("[setup] 缺少 QQ_BOT_APPID/QQ_BOT_APPSECRET 或配置，插件未启用");
+  // ---- 事件：session_start 选/抢 qqbot + 启动网关 ----
+  pi.on("session_start", async (event) => {
+    const { accounts, errors } = loadAccounts();
+    for (const message of errors) log("[setup] 配置问题:", message);
+    if (accounts.length === 0) {
+      log("[setup] 未配置 QQ bot（或配置不可用），插件未启用");
       return;
     }
-    state.cfg = cfg;
+
+    // 会话重建（/reload、/new…）时优先沿用自己的 bot：上一轮释放前写了 owner 记录
+    const pin = pinnedAccountName();
+    const pool: QQBotAccount[] = pin
+      ? accounts.filter((a) => a.name === pin || a.appId === pin)
+      : accounts;
+    if (pool.length === 0) {
+      log("[setup] PI_QQBOT_ACCOUNT=", pin, "不在配置里（可选:", accounts.map((a) => a.name).join(", "), "），插件未启用");
+      return;
+    }
+    state.candidates = pool.map((a) => ({ name: a.name, appId: a.appId }));
+
+    const ownPid = process.pid;
+    const preferredAppId = state.candidates
+      .map((c) => readOwner(c.appId))
+      .find((owner) => owner?.pid === ownPid)?.appId;
+
     // 新会话：清空 remember 记忆与自动同意开关（自动同意只在当前会话有效）
     state.approver.reset();
     // 手动暂停的自动汇报同样只在本会话有效
     state.progressMuted = false;
     state.progressPaused = false;
-    // 队列上限来自配置；新会话不继承上一个会话遗留的待执行任务
-    state.queue.setLimit(cfg.queue.max);
     state.queue.clear();
-    log("[setup] 配置已加载 sandbox=", cfg.sandbox, "queue.max=", cfg.queue.max);
 
-    const restBase = cfg.sandbox ? REST_BASE_SANDBOX : REST_BASE_PROD;
-    const auth = new AuthManager(cfg.appId, cfg.appSecret);
-    const api = new QQApi({ restBase, getToken: () => auth.getToken() });
-    state.api = api;
+    // 凭据不可用的 bot 在本次会话内不再尝试（配置在 session_start 读取，改完 /reload 才生效）
+    const unusable = new Set<string>();
+    const verifyAccount =
+      options?.verifyCredentials ??
+      (async (account: QQBotAccount) => {
+        const auth = new AuthManager(account.appId, account.config.appSecret);
+        await auth.getToken(); // 抢到锁之后先验凭据，失败就不占着这个槽位
+        return auth;
+      });
 
-    const startGateway = () => {
+    const applyClaim = (claim: Claim, account: QQBotAccount, auth: AuthManager) => {
+      const cfg = account.config;
+      state.cfg = cfg;
+      state.account = { name: account.name, appId: account.appId };
+      state.releaseLock = claim.release;
+      // 只有一个 bot（含 v1 旧配置）→ 继续写旧文件名，升级后日志不断线
+      configureLog(accounts.length === 1 ? null : account.name);
+      state.queue.setLimit(cfg.queue.max);
+      log(
+        "[setup] 配置已加载 bot=",
+        `"${account.name}"`,
+        "appId=",
+        account.appId,
+        "sandbox=",
+        cfg.sandbox,
+        "queue.max=",
+        cfg.queue.max,
+        "reason=",
+        (event as any)?.reason ?? "startup",
+      );
+
+      // 提示：接入成功 / 换进程接管（后者一定要带工作目录）
+      const cwd = process.cwd();
+      if (claim.takeover && claim.previous) {
+        log(
+          "[lock] qqbot",
+          `"${account.name}"`,
+          "换进程接管: pid",
+          claim.previous.pid,
+          "→",
+          process.pid,
+          "· cwd",
+          claim.previous.cwd || "?",
+          "→",
+          cwd,
+        );
+        state.claimNote = `（qqbot「${account.name}」已由新实例接管 · 当前工作目录 ${cwd}）`;
+      } else if (claim.reclaimed) {
+        log("[lock] 重新接入自己的 qqbot（同进程会话重建）");
+      } else {
+        log("[lock] 接入 qqbot", `"${account.name}"`, `(${account.appId})`, "· cwd=", cwd, "· pid=", process.pid);
+        state.claimNote = `（已接入 qqbot「${account.name}」）`;
+      }
+
+      const restBase = cfg.sandbox ? REST_BASE_SANDBOX : REST_BASE_PROD;
+      const api = new QQApi({ restBase, getToken: () => auth.getToken() });
+      state.api = api;
+
+      if (options?.disableGateway) {
+        log("[setup] 测试模式：跳过 QQ 网关");
+        return;
+      }
       const gateway = new QQGateway({
         getGatewayUrl: createGatewayUrlFetcher(restBase, () => auth.getToken()),
         getToken: () => auth.getToken(),
         intents: INTENT_GROUP_AND_C2C,
         connected: () => {},
         disconnected: () => {},
-        message: (msg) => handleMessage(pi, state, api, cfg, msg),
+        message: (msg) => handleMessage(pi, state, api, state.cfg ?? cfg, msg),
       });
       state.gateway = gateway;
       log("[lock] 启动 QQ 网关");
       gateway.start();
     };
 
-    // 单实例锁：只有抢到锁的实例连接 QQ
-    const lockPath = LOCK_PATH(cfg.appId);
-    const release = await tryAcquireLock(lockPath);
-    if (release) {
-      state.releaseLock = release;
-      log("[lock] 抢锁成功，本实例为 QQ bot 宿主");
-      startGateway();
-    } else {
-      log("[lock] 锁被占用，本实例进入待命");
-      state.stopRetry = startLockRetry(lockPath, (r) => {
-        state.releaseLock = r;
-        log("[lock] 抢锁成功，接管 QQ bot");
-        startGateway();
-      });
-    }
+    // 抢一个、验一下凭据、验不过就放锁换下一个
+    const tryClaimOnce = async (): Promise<boolean> => {
+      const remaining = state.candidates.filter((c) => !unusable.has(c.appId));
+      if (remaining.length === 0) return false;
+      const result = await claimAny(remaining, { preferredAppId });
+      if (!result.claim) {
+        const detail = result.skipped
+          .map(
+            (s) =>
+              `${s.name}:${s.reason === "online" ? "在线" : s.reason === "reserved" ? `被 pid ${s.owner?.pid} 重载中` : "刚被抢走"}`,
+          )
+          .join(", ");
+        log("[lock] 本轮无可接入的 qqbot（", detail, "）");
+        return false;
+      }
+      const claim = result.claim;
+      const account = pool.find((a) => a.appId === claim.appId);
+      if (!account) {
+        await claim.release().catch(() => {});
+        unusable.add(claim.appId);
+        return tryClaimOnce();
+      }
+      try {
+        const auth = await verifyAccount(account);
+        applyClaim(claim, account, auth);
+        return true;
+      } catch (e) {
+        await claim.release().catch(() => {});
+        unusable.add(account.appId);
+        log(
+          "[lock] qqbot",
+          `"${account.name}"`,
+          "凭据不可用：",
+          String(e).slice(0, 160),
+          "→ 已放锁并跳过该 bot（改好配置后 /reload 再试）",
+        );
+        return tryClaimOnce();
+      }
+    };
+
+    // 待命：还有「可能变可用」的候选就 5s 重扫——否则别人退出后没人接管
+    const enterStandby = () => {
+      if (!state.candidates.some((c) => !unusable.has(c.appId))) {
+        log("[lock] 没有可接入的 qqbot（其余在线或凭据不可用），本进程不接入 QQ");
+        return;
+      }
+      log("[lock] 本进程待命，5s 后重扫");
+      state.stopRetry = startClaimRetry(
+        () => state.candidates.filter((c) => !unusable.has(c.appId)),
+        (claim) => {
+          state.stopRetry = null;
+          void (async () => {
+            const account = pool.find((a) => a.appId === claim.appId);
+            if (!account || state.gateway) {
+              await claim.release().catch(() => {});
+              enterStandby();
+              return;
+            }
+            try {
+              const auth = await verifyAccount(account);
+              applyClaim(claim, account, auth);
+            } catch (e) {
+              await claim.release().catch(() => {});
+              unusable.add(account.appId);
+              log("[lock] qqbot", `"${account.name}"`, "凭据不可用：", String(e).slice(0, 160), "→ 放锁继续待命");
+              enterStandby();
+            }
+          })();
+        },
+        { preferredAppId },
+      );
+    };
+
+    if (await tryClaimOnce()) return;
+    enterStandby();
   });
 
   // ---- 事件：session_shutdown 清理 ----
-  pi.on("session_shutdown", async () => {
-    log("[shutdown] 清理资源");
+  pi.on("session_shutdown", async (event) => {
+    const reason = String((event as any)?.reason ?? "quit");
+    log("[shutdown] 清理资源 reason=", reason);
     clearCancelTimer(state);
     stopProgressTimer(state);
     const dropped = state.queue.clear();
     if (dropped.length > 0) log("[shutdown] 丢弃队列任务", dropped.length, "条");
     if (state.stopRetry) state.stopRetry();
     state.gateway?.stop();
+    // reload/new/fork/resume 只是「本进程换会话」，马上会重新接入：先贴预约，别让别人抢走
+    if (state.account && state.releaseLock && reason !== "quit") {
+      reserveBeforeRelease(state.account, reason);
+      log("[lock] qqbot", `"${state.account.name}"`, "临时释放（reason=", reason, "），已留预约窗口");
+    }
     if (state.releaseLock) {
       try {
         await state.releaseLock();
@@ -308,6 +458,7 @@ export default function (
     state.releaseLock = null;
     state.gateway = null;
     state.api = null;
+    state.account = null;
   });
 
   // ---- /qq：QQ 侧命令的桥接入口 ----
@@ -726,13 +877,14 @@ export async function handleMessage(
         [
           "pi-qqbot 指令:",
           "/progress — 查看进度；/progress off 暂停自动汇报、/progress on 恢复（本会话有效）",
-          "/status — 查看状态（忙闲 / 队列 / 自动同意 / 待审批 / 自动汇报）",
+          "/status — 查看状态（当前 qqbot / 忙闲 / 队列 / 自动同意 / 待审批 / 自动汇报）",
           "/queue — 查看队列；/queue clear 清空；/queue drop <编号> 删一条",
           "/reset — 清空回复缓冲、审批记忆与自动同意（不换会话；换会话发 /new）",
           "/cancel（或「取消」「停止」）— 中断正在运行的任务并清空队列",
           "/help — 帮助",
           "pi 的命令优先：/reload /new /compact /session /name /model /thinking，以及扩展命令、模板与 /skill:xxx。",
           "忙碌时发来的普通消息（含模板/skill 命令）会排队，当前任务结束后自动执行。",
+          "多 bot：配置了多个 qqbot 时，多个 pi 进程会按列表顺序各自接入一个，抢不到的待命重扫。",
           "其余文本交给 pi 当作对话处理。",
         ].join("\n"),
       );
@@ -740,6 +892,7 @@ export async function handleMessage(
     }
     if (cmd?.name === "status") {
       const lines = [
+        `bot: ${state.account ? `${state.account.name} (…${state.account.appId.slice(-4)})` : "未接入"} · cwd: ${process.cwd()}`,
         `状态: ${state.busy ? "处理中（发送 /cancel 可中断）" : state.queue.size > 0 ? "空闲，但有排队任务待派发" : "空闲"}`,
         `队列: ${state.queue.size} 条待执行${state.queue.size > 0 ? "（发 /queue 查看）" : ""}`,
         `自动同意: ${state.approver.autoAllowed ? "已开启（本会话有效）" : "未开启"}`,
@@ -848,6 +1001,12 @@ async function replyTo(
   text: string,
   format: "text" | "markdown" = "text",
 ): Promise<boolean> {
+  // 本进程刚接入 / 刚接管这个 qqbot：第一条回执带上身份与工作目录
+  if (state.claimNote) {
+    const note = state.claimNote;
+    state.claimNote = null;
+    text = `${note}\n${text}`;
+  }
   const ref = state.passiveRefs.get(openid);
   let delivered = true;
   for (const chunk of splitText(text)) {

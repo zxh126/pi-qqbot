@@ -2,8 +2,29 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { redactSecrets } from "./redact";
+import { LOG_PATH as ACCOUNT_LOG_PATH } from "./constants";
 
-const LOG_PATH = path.join(os.homedir(), ".pi", "agent", "pi-qqbot.log");
+/**
+ * 日志文件。默认仍写旧的单文件 `pi-qqbot.log`（1.x 行为、旧测试与旧排查习惯都靠它），
+ * 一旦 `configureLog(账号名)` 被调用（多 bot 场景）就改成 `pi-qqbot-<账号>.log`：
+ * 同一台机器跑多个 pi 进程时，各账号的日志不交织。
+ */
+let currentPath: string | null = null;
+const legacyPath = () => path.join(os.homedir(), ".pi", "agent", "pi-qqbot.log");
+const logPath = () => currentPath ?? legacyPath();
+
+/**
+ * 指定本进程的账号：之后所有日志写进该账号的日志文件。
+ * `null` = 单 bot 场景，继续写旧的 `pi-qqbot.log`（v1 配置升级后日志位置不变）。
+ */
+export function configureLog(account: string | null): void {
+  currentPath = account ? ACCOUNT_LOG_PATH(account) : legacyPath();
+}
+
+/** 当前日志文件路径（诊断用） */
+export function currentLogPath(): string {
+  return logPath();
+}
 
 const pad = (value: number, width = 2): string =>
   String(Math.trunc(Math.abs(value))).padStart(width, "0");
@@ -30,7 +51,7 @@ export function log(...args: unknown[]) {
   // 日志会留在磁盘上：落盘前统一脱敏（Authorization、token=、URL userinfo、私钥块等）
   const line = `[${timestamp()}] ${redactSecrets(body)}\n`;
   try {
-    fs.appendFileSync(LOG_PATH, line, "utf8");
+    fs.appendFileSync(logPath(), line, "utf8");
   } catch {
     /* ignore */
   }

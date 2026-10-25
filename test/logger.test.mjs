@@ -17,7 +17,8 @@ fs.mkdirSync(path.join(tmpHome, ".pi", "agent"), { recursive: true });
 
 const { createJiti } = await import("jiti");
 const jiti = createJiti(import.meta.url, { interopDefault: true });
-const { log, timestamp } = await jiti.import("../logger.ts");
+const logger = await jiti.import("../logger.ts");
+const { log, timestamp, configureLog, currentLogPath } = logger;
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
@@ -76,6 +77,25 @@ test("log() 写出的行以本地时间戳开头，并指向隔离目录里的�
   assert.ok(match, `日志行时间戳格式不对: ${line}`);
   assert.ok(line.endsWith(' hello {"a":1}'), `日志内容不对: ${line}`);
   assert.equal(`${match[8]}${match[9]}:${match[10]}`, localOffsetLabel());
+});
+
+test("configureLog(账号) → 改写到按账号分文件；configureLog(null) → 回到旧文件名", () => {
+  configureLog(null);
+  assert.equal(currentLogPath(), path.join(tmpHome, ".pi", "agent", "pi-qqbot.log"), "单 bot 应继续用旧文件名");
+
+  configureLog("work");
+  const expected = path.join(tmpHome, ".pi", "agent", "pi-qqbot-work.log");
+  assert.equal(currentLogPath(), expected);
+  log("per-account");
+  const line = fs.readFileSync(expected, "utf8").trimEnd().split(/\r?\n/).at(-1);
+  assert.ok(line.endsWith(" per-account"), `应写进按账号分文件: ${line}`);
+
+  // 另一个账号互不影响
+  configureLog("home");
+  log("another");
+  const other = path.join(tmpHome, ".pi", "agent", "pi-qqbot-home.log");
+  assert.ok(fs.readFileSync(other, "utf8").includes("another"));
+  assert.ok(!fs.readFileSync(expected, "utf8").includes("another"), "不应写回上一个账号的文件");
 });
 
 let failed = 0;
