@@ -484,8 +484,15 @@ export default function (
 }
 
 /** 取消/停止这类「打断当前任务」的表达 */
+/**
+ * 取消/停止这类「打断当前任务」的表达。
+ *
+ * 注意分工：「停」「停下」「停一下」属于**中断任务**（用户定的：停 = 停止干活）；
+ * 想只关掉进度推送请用「别汇报了」「闭嘴」「/progress off」；
+ * 「停止汇报」因为带了名词，不算取消，走静音。
+ */
 const RE_CANCEL =
-  /^(\/cancel|\/stop|\/abort|取消|停止|中止|终止|算了|cancel|stop|abort)$/i;
+  /^(\/cancel|\/stop|\/abort|取消|停止|中止|终止|算了|停|停下|停一下|停停|停掉|别跑了|cancel|stop|abort)$/i;
 
 function isCancelIntent(text: string): boolean {
   return RE_CANCEL.test(text.trim());
@@ -880,7 +887,8 @@ export async function handleMessage(
           "/status — 查看状态（当前 qqbot / 忙闲 / 队列 / 自动同意 / 待审批 / 自动汇报）",
           "/queue — 查看队列；/queue clear 清空；/queue drop <编号> 删一条",
           "/reset — 清空回复缓冲、审批记忆与自动同意（不换会话；换会话发 /new）",
-          "/cancel（或「取消」「停止」）— 中断正在运行的任务并清空队列",
+          "/cancel（或「取消」「停止」「停」）— 中断正在运行的任务并清空队列",
+          "只关进度推送：/progress off（或「别汇报了」「闭嘴」）；「停」是中断任务，不是静音",
           "/help — 帮助",
           "pi 的命令优先：/reload /new /compact /session /name /model /thinking，以及扩展命令、模板与 /skill:xxx。",
           "忙碌时发来的普通消息（含模板/skill 命令）会排队，当前任务结束后自动执行。",
@@ -1109,14 +1117,65 @@ const UNMUTE_ARGS = new Set([
   "继续汇报",
 ]);
 
-/** 不带斜杠的「暂停汇报」类说法（整句匹配，避免误伤正常聊天） */
-const RE_REPORTS_OFF =
-  /^(?:请|帮我|给我)?\s*(?:暂停|停止|关闭|关掉|别|不要|别再)(?:自动)?(?:的)?(?:进度汇报|进度|进展|汇报|推送|播报|报告)(?:上报|推送|汇报)?(?:了|吧)?$/;
-const RE_REPORTS_ON =
-  /^(?:请|帮我|给我)?\s*(?:恢复|继续|开启|打开|开始)(?:自动)?(?:的)?(?:进度汇报|进度|进展|汇报|推送|播报|报告)(?:上报|推送|汇报)?(?:吧)?$/;
+/**
+ * 不带斜杠的口令（整句匹配，避免误伤正常聊天）。
+ *
+ * 三类：
+ * 1. 问进度：「汇报一下当前进度」「看一下进度」「进度如何」→ 回一次摘要
+ * 2. 静音：「暂停汇报进度」「别汇报了」「别说了」「闭嘴」「停」→ 暂停自动汇报
+ * 3. 恢复：「恢复汇报」「接着说」→ 重新打开自动汇报
+ *
+ * 注意：「停止/取消/中止」是**中断任务**（RE_CANCEL，更早判定），不是静音；
+ * 「停止汇报」才走静音。
+ */
+const REPORT_LEAD = "(?:请|帮我|给我|麻烦|暂时|先)?\\s*";
+/** 汇报名词的两种语序（进度汇报 / 汇报进度） */
+const REPORT_NOUN =
+  "(?:(?:进度|进展)(?:汇报|报告|推送|播报|上报)?|(?:汇报|报告|推送|播报|上报)(?:进度|进展)?)";
+const REPORT_TAIL = "\\s*(?:了|吧|哦|啊|呀|嘛|啦|呗)*";
 
-/** 不带斜杠的进度问询：「进度」「当前进度」「现在进展」（可带子命令） */
-const BARE_PROGRESS_RE = /^(?:progress|(?:当前|现在|目前)?的?(?:进度|进展))(?:\s+([\s\S]*))?$/i;
+/** 问进度（含「汇报一下…」这类祈使句） */
+const BARE_PROGRESS_RE = new RegExp(
+  "^" +
+    REPORT_LEAD +
+    "(?:(?:汇报|报告|报|说说|讲讲|看|看看|查|查查|查看|显示|展示)(?:一下|下|个|一眼)?\\s*)?" +
+    "(?:当前|现在|目前)?\\s*(?:的)?\\s*(?:progress|进度|进展)" +
+    "(?:\\s*(?:如何|怎么样|怎样|呢|啦|了|吗))?" +
+    "(?:\\s+([\\s\\S]*))?$",
+  "i",
+);
+
+/** 静音：带「汇报」名词的 */
+const RE_REPORTS_OFF = new RegExp(
+  "^" +
+    REPORT_LEAD +
+    "(?:暂停|停止|停下|关闭|关掉|别再|别|不要|不用|甭|闭嘴|安静|打住)\\s*" +
+    "(?:自动|定时|定期)?\\s*(?:的)?\\s*" +
+    REPORT_NOUN +
+    REPORT_TAIL +
+    "$",
+);
+/** 静音：不提「汇报」的纯闭嘴类（停/停下 不在此列——它们属于中断任务） */
+const RE_SILENCE = new RegExp(
+  "^" +
+    REPORT_LEAD +
+    "(?:闭嘴|安静|安静点|安静下|别说了|别讲了|别吵了?|别推了|别发了|别报了|打住)" +
+    REPORT_TAIL +
+    "$",
+);
+/** 恢复：说清楚要恢复汇报，或者「接着说」 */
+const RE_REPORTS_ON = new RegExp(
+  "^" +
+    REPORT_LEAD +
+    "(?:恢复|继续|开启|打开|开始|接着说|接着说吧|说下去|接着报)\\s*" +
+    "(?:自动|定时|定期)?\\s*(?:的)?\\s*" +
+    REPORT_NOUN +
+    REPORT_TAIL +
+    "$",
+);
+const RE_RESUME_TALK = new RegExp("^" + REPORT_LEAD + "(?:接着说|说下去|接着报)" + REPORT_TAIL + "$");
+
+/** 不带斜杠的进度问询：「进度」「当前进度」「汇报一下当前进度」（可带子命令） */
 
 function parseCommand(text: string): { name: "reset" | "status" | "help" | "queue" | "progress"; args: string } | null {
   // 注意：/new 现在属于 pi 的内置命令（由 slash 路由接管，真的开新会话），
@@ -1132,11 +1191,11 @@ function parseCommand(text: string): { name: "reset" | "status" | "help" | "queu
       args: (slash[2] ?? "").trim(),
     };
   }
-  // 裸文本：「进度」「当前进度」→ 看一次；「暂停汇报」「恢复汇报」→ 开关
+  // 裸文本：先认「问进度」，再认「静音/恢复」
   const bare = BARE_PROGRESS_RE.exec(t);
   if (bare) return { name: "progress", args: (bare[1] ?? "").trim() };
-  if (RE_REPORTS_OFF.test(t)) return { name: "progress", args: "off" };
-  if (RE_REPORTS_ON.test(t)) return { name: "progress", args: "on" };
+  if (RE_REPORTS_OFF.test(t) || RE_SILENCE.test(t)) return { name: "progress", args: "off" };
+  if (RE_REPORTS_ON.test(t) || RE_RESUME_TALK.test(t)) return { name: "progress", args: "on" };
   return null;
 }
 

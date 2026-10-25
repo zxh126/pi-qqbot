@@ -371,6 +371,106 @@ test("/progress 未知子命令 → 回用法；/status 显示自动汇报状态
 	assert.match(h.sent.at(-1).text, /自动汇报: 已暂停/);
 });
 
+test("口令语序两边都认：暂停汇报进度 / 恢复汇报进度，且不误伤任务句", async () => {
+	const h = createHarness();
+	await startRun(h);
+
+	// 两种语序 + 口语尾都要能暂停
+	for (const phrase of ["暂停汇报进度", "暂停进度汇报", "暂停定时汇报", "别汇报了吧", "暂时别汇报进度"]) {
+		h.state.progressMuted = false;
+		await h.send(phrase);
+		assert.equal(h.state.progressMuted, true, `「${phrase}」应被识别为暂停`);
+	}
+
+	// 恢复同理
+	for (const phrase of ["恢复汇报进度", "恢复进度汇报", "恢复定时汇报"]) {
+		h.state.progressMuted = true;
+		await h.send(phrase);
+		assert.equal(h.state.progressMuted, false, `「${phrase}」应被识别为恢复`);
+	}
+	await h.emit("agent_settled");
+
+	// 任务句不能被吞成口令（每次发前把 busy 清掉，否则第二句会被排进队列）
+	for (const task of ["进度汇报怎么写", "帮我加个进度条", "进度条太长"]) {
+		h.state.busy = false;
+		h.state.dispatching = false;
+		h.forwarded.length = 0;
+		await h.send(task);
+		assert.equal(h.forwarded.length, 1, `「${task}」应作为普通消息转给 pi`);
+	}
+});
+
+test("口语静音词：别汇报了 / 别说了 / 闭嘴 / 安静 / 打住 / 停止汇报都算暂停汇报", async () => {
+	const h = createHarness({ enabled: false });
+	for (const phrase of ["别汇报了", "别说了", "闭嘴", "安静", "别推了", "打住", "暂停汇报进度", "停止汇报"]) {
+		h.state.progressMuted = false;
+		h.forwarded.length = 0;
+		await h.send(phrase);
+		assert.equal(h.state.progressMuted, true, `「${phrase}」应暂停汇报`);
+		assert.equal(h.forwarded.length, 0, `「${phrase}」不应转给 pi`);
+		assert.match(h.sent.at(-1).text, /已暂停自动进度汇报/);
+	}
+	await h.emit("agent_settled");
+});
+
+test("「停/停下/停一下/停止/取消」都是中断任务，不是静音", async () => {
+	const h = createHarness({ enabled: false });
+	for (const phrase of ["停止", "取消", "停", "停下", "停一下", "停停", "别跑了"]) {
+		h.state.cancelled = false;
+		h.state.progressMuted = false;
+		await startRun(h);
+		await h.send(phrase);
+		assert.equal(h.state.cancelled, true, `「${phrase}」应中断任务`);
+		assert.equal(h.state.progressMuted, false, `「${phrase}」不应被当成静音指令`);
+		await wait(20);
+		assert.equal(h.state.progressTimer, null, `「${phrase}」应停掉进度定时器`);
+	}
+	await h.emit("agent_settled");
+});
+
+test("「停止汇报」带名词，仍然是静音而不是中断任务", async () => {
+	const h = createHarness({ enabled: false });
+	await startRun(h);
+	await h.send("停止汇报");
+	assert.equal(h.state.progressMuted, true);
+	assert.equal(h.state.cancelled, false, "带「汇报」的不是取消");
+	await h.emit("agent_settled");
+});
+
+test("主动问进度：「汇报一下当前进度」「看一下进度」「进度如何」都是指令", async () => {
+	const h = createHarness({ enabled: false });
+	// 空闲时：直接回「没有正在运行的任务」，不当作聊天转给 pi
+	for (const phrase of ["汇报一下当前进度", "看一下进度", "进度如何", "进度怎么样", "当前进度"]) {
+		h.state.busy = false;
+		h.state.dispatching = false;
+		h.forwarded.length = 0;
+		await h.send(phrase);
+		assert.equal(h.forwarded.length, 0, `「${phrase}」不应转给 pi`);
+		assert.match(h.sent.at(-1).text, /没有正在运行的任务/);
+	}
+
+	// 忙碌时：回一次摘要，且不进队列
+	await startRun(h);
+	await h.emit("tool_execution_start", { toolCallId: "c1", toolName: "bash", args: { command: "npm test" } });
+	h.sent.length = 0;
+	await h.send("汇报一下当前进度");
+	assert.match(h.sent.at(-1).text, /\[进度/);
+	assert.equal(h.state.queue.size, 0, "问进度不应入队");
+	await h.emit("agent_settled");
+});
+
+test("新口令不误伤：别说笑了 / 停下来想想 / 汇报一下这份文档 仍转给 pi", async () => {
+	const h = createHarness({ enabled: false });
+	for (const phrase of ["别说笑了", "停下来想想", "闭嘴不会说话", "汇报一下这份文档", "帮我加个进度条"]) {
+		h.state.busy = false;
+		h.state.dispatching = false;
+		h.forwarded.length = 0;
+		await h.send(phrase);
+		assert.equal(h.forwarded.length, 1, `「${phrase}」应作为普通消息转给 pi`);
+		assert.equal(h.state.progressMuted, false);
+	}
+});
+
 // ---------------------------------------------------------------------------
 
 let failed = 0;
