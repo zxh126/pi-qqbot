@@ -2,7 +2,8 @@
  * 任务进度推送测试。
  *
  * 覆盖：15s 定时推送内容 / 发送失败后暂停 / 用户问询恢复 / 最终答案补发 /
- * `/progress` 与 `/status` / 关闭开关后不推送。
+ * `/progress` 与 `/status` / 关闭开关后不推送 /
+ * 手动暂停与恢复（/progress off|on、「暂停汇报」「恢复汇报」，会话内有效）/ "当前进度" 只回一次不影响暂停。
  *
  * 运行：node test/progress.test.mjs
  */
@@ -227,6 +228,147 @@ test("取消时停掉进度定时器", async () => {
 	await wait(50);
 	assert.equal(h.state.progressTimer, null, "/cancel 后应停表");
 	assert.equal(h.state.progress.running, false);
+});
+
+test("/progress off 暂停自动推送、/progress on 恢复（run 期间即时生效）", async () => {
+	const h = createHarness();
+	await startRun(h);
+	await wait(150);
+	assert.ok(h.sent.length >= 1, "先确认本来在推");
+
+	h.sent.length = 0;
+	await h.send("/progress off");
+	assert.equal(h.state.progressMuted, true, "应记下已暂停");
+	assert.match(h.sent.at(-1).text, /已暂停自动进度汇报/);
+
+	h.sent.length = 0;
+	await wait(220);
+	assert.equal(h.sent.length, 0, `暂停期间不应再推，实际 ${h.sent.length}`);
+
+	h.sent.length = 0;
+	await h.send("/progress on");
+	assert.equal(h.state.progressMuted, false);
+	assert.match(h.sent.at(-1).text, /已恢复自动进度汇报/);
+
+	h.sent.length = 0;
+	await wait(220);
+	assert.ok(h.sent.length >= 2, `恢复后应继续推，实际 ${h.sent.length}`);
+	await h.emit("agent_settled");
+});
+
+test("暂停跨 run 有效（agent_start 不复位），新会话才复位", async () => {
+	const h = createHarness();
+	await startRun(h);
+	await h.send("/progress off");
+	assert.equal(h.state.progressMuted, true);
+	await h.emit("agent_settled");
+
+	// 第二个 run：agent_start 会把配额暂停清掉，但不能清掉手动暂停
+	h.sent.length = 0;
+	await startRun(h);
+	assert.equal(h.state.progressMuted, true, "手动暂停不应被 agent_start 复位");
+	await wait(220);
+	assert.equal(h.sent.length, 0, "第二个 run 仍不应推送");
+	await h.emit("agent_settled");
+
+	// 新会话（session_start 重新加载配置）才恢复默认开启
+	h.sent.length = 0;
+	await h.send("/progress on");
+	assert.equal(h.state.progressMuted, false);
+});
+
+test("暂停后手动问进度：仍回摘要，但不解除暂停", async () => {
+	const h = createHarness();
+	await startRun(h);
+	await h.emit("tool_execution_start", { toolCallId: "c1", toolName: "bash", args: { command: "npm test" } });
+	await h.send("/progress off");
+
+	h.sent.length = 0;
+	await h.send("/progress");
+	const text = h.sent.at(-1).text;
+	assert.match(text, /\[进度/);
+	assert.match(text, /自动汇报已暂停/);
+	assert.equal(h.state.progressMuted, true, "看一次不应解除暂停");
+
+	h.sent.length = 0;
+	await wait(220);
+	assert.equal(h.sent.length, 0, "看完一次仍应静默");
+	await h.emit("agent_settled");
+});
+
+test("暂停后「当前进度」「现在进度」也只回一次，且不解除暂停", async () => {
+	const h = createHarness();
+	await startRun(h);
+	await h.emit("tool_execution_start", { toolCallId: "c1", toolName: "bash", args: { command: "npm test" } });
+	await h.send("暂停汇报");
+
+	for (const ask of ["当前进度", "现在进度", "进度"]) {
+		h.sent.length = 0;
+		await h.send(ask);
+		const text = h.sent.at(-1).text;
+		assert.match(text, /\[进度/, `「${ask}」应附当前进度摘要`);
+		assert.match(text, /自动汇报已暂停/, `「${ask}」应提醒仍处于暂停`);
+		assert.equal(h.state.progressMuted, true, `「${ask}」不应解除暂停`);
+		assert.equal(h.state.queue.size, 0, `「${ask}」不应入队`);
+	}
+
+	h.sent.length = 0;
+	await wait(220);
+	assert.equal(h.sent.length, 0, "问完仍应静默（定时汇报没被打开）");
+
+	// 只有「恢复汇报」/ /progress on 才重新打开定时汇报
+	await h.send("恢复汇报");
+	assert.equal(h.state.progressMuted, false);
+	h.sent.length = 0;
+	await wait(220);
+	assert.ok(h.sent.length >= 2, `「恢复汇报」后定时汇报应重新开跑，实际 ${h.sent.length}`);
+	await h.emit("agent_settled");
+});
+
+test("空闲时问「当前进度」→ 直说没任务在跑（不当聊天转给 pi）", async () => {
+	const h = createHarness({ enabled: false });
+	await h.send("当前进度");
+	assert.match(h.sent.at(-1).text, /没有正在运行的任务/);
+	assert.equal(h.forwarded.length, 0, "不应作为聊天转给 pi");
+
+	// 只是包含「进度」的任务句仍要正常转给 pi
+	await h.send("给我看看 build 的进度报告怎么写");
+	assert.equal(h.forwarded.length, 1);
+});
+
+test("不带斜杠的「暂停汇报」/「恢复汇报」生效，普通聊天不被误伤", async () => {
+	const h = createHarness();
+	await startRun(h);
+	await h.send("暂停汇报");
+	assert.equal(h.state.progressMuted, true);
+	assert.match(h.sent.at(-1).text, /已暂停自动进度汇报/);
+
+	h.sent.length = 0;
+	await h.send("恢复自动进度汇报");
+	assert.equal(h.state.progressMuted, false);
+	assert.match(h.sent.at(-1).text, /已恢复自动进度汇报/);
+	await h.emit("agent_settled");
+
+	// 「帮我加个进度条」这类任务不该被当成口令
+	h.forwarded.length = 0;
+	await h.send("帮我加个进度条");
+	assert.equal(h.forwarded.length, 1, "应作为普通消息送入 pi");
+	assert.equal(h.state.progressMuted, false);
+});
+
+test("/progress 未知子命令 → 回用法；/status 显示自动汇报状态", async () => {
+	const h = createHarness({ enabled: false });
+	await h.send("/progress 哗哗");
+	assert.match(h.sent.at(-1).text, /用法: \/progress/);
+
+	h.sent.length = 0;
+	await h.send("/status");
+	assert.match(h.sent.at(-1).text, /自动汇报: 未启用/);
+
+	await h.send("/progress off");
+	h.sent.length = 0;
+	await h.send("/status");
+	assert.match(h.sent.at(-1).text, /自动汇报: 已暂停/);
 });
 
 // ---------------------------------------------------------------------------

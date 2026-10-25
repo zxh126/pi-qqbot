@@ -60,6 +60,8 @@ interface State {
   progressTimer: ReturnType<typeof setInterval> | null;
   /** 推送失败后暂停自动推送，直到用户主动询问 */
   progressPaused: boolean;
+  /** 用户手动暂停自动推送（本会话有效：跨 run 保留，/progress on 恢复） */
+  progressMuted: boolean;
   /** 最终答案发送失败时缓存，下一条消息时补发 */
   undelivered: { openid: string; text: string } | null;
 }
@@ -90,6 +92,7 @@ export function createInitialState(): State {
     progress: new ProgressTracker(),
     progressTimer: null,
     progressPaused: false,
+    progressMuted: false,
     undelivered: null,
   };
 }
@@ -242,6 +245,9 @@ export default function (
     state.cfg = cfg;
     // 新会话：清空 remember 记忆与自动同意开关（自动同意只在当前会话有效）
     state.approver.reset();
+    // 手动暂停的自动汇报同样只在本会话有效
+    state.progressMuted = false;
+    state.progressPaused = false;
     // 队列上限来自配置；新会话不继承上一个会话遗留的待执行任务
     state.queue.setLimit(cfg.queue.max);
     state.queue.clear();
@@ -719,7 +725,8 @@ export async function handleMessage(
         msg.openid,
         [
           "pi-qqbot 指令:",
-          "/status — 查看状态（忙闲 / 队列 / 自动同意 / 待审批）",
+          "/progress — 查看进度；/progress off 暂停自动汇报、/progress on 恢复（本会话有效）",
+          "/status — 查看状态（忙闲 / 队列 / 自动同意 / 待审批 / 自动汇报）",
           "/queue — 查看队列；/queue clear 清空；/queue drop <编号> 删一条",
           "/reset — 清空回复缓冲、审批记忆与自动同意（不换会话；换会话发 /new）",
           "/cancel（或「取消」「停止」）— 中断正在运行的任务并清空队列",
@@ -737,24 +744,66 @@ export async function handleMessage(
         `队列: ${state.queue.size} 条待执行${state.queue.size > 0 ? "（发 /queue 查看）" : ""}`,
         `自动同意: ${state.approver.autoAllowed ? "已开启（本会话有效）" : "未开启"}`,
         `待审批: ${state.approver.pendingCount}`,
+        `自动汇报: ${describeProgressMode(state)}`,
       ];
       if (state.busy) {
         const snapshot = state.progress.summary();
         if (snapshot) lines.push("", snapshot);
-        // 用户主动问询：恢复自动推送
-        state.progressPaused = false;
+        // 用户主动问询：恢复自动推送（手动暂停的不算）
+        if (!state.progressMuted) state.progressPaused = false;
       }
       await replyTo(api, state, msg.openid, lines.join("\n"));
       return;
     }
     if (cmd?.name === "progress") {
+      const sub = (cmd.args ?? "").trim().toLowerCase();
+      if (MUTE_ARGS.has(sub)) {
+        const was = state.progressMuted;
+        state.progressMuted = true;
+        state.progressPaused = false;
+        log("[progress] 用户暂停自动进度推送（本会话有效）", was ? "（已经是暂停状态）" : "");
+        await replyTo(
+          api,
+          state,
+          msg.openid,
+          was
+            ? "自动汇报本来就已暂停。发 /progress on（或「恢复汇报」）可以恢复。"
+            : "已暂停自动进度汇报（本会话有效，换会话或重启后恢复默认开启）。需要时发 /progress 仍可查看一次，发 /progress on 恢复。",
+        );
+        return;
+      }
+      if (UNMUTE_ARGS.has(sub)) {
+        const was = state.progressMuted;
+        state.progressMuted = false;
+        state.progressPaused = false;
+        log("[progress] 用户恢复自动进度推送");
+        await replyTo(
+          api,
+          state,
+          msg.openid,
+          was
+            ? `已恢复自动进度汇报${state.cfg?.progress?.enabled === false ? "（但配置 progress.enabled=false，仍不会推送）" : ""}。`
+            : "自动汇报本来就是开启的。",
+        );
+        return;
+      }
+      if (sub) {
+        await replyTo(
+          api,
+          state,
+          msg.openid,
+          "用法: /progress（看一次）| /progress off（暂停自动汇报）| /progress on（恢复）。也可以说「暂停汇报」「恢复汇报」。",
+        );
+        return;
+      }
       const snapshot = state.progress.summary();
-      state.progressPaused = false;
+      if (!state.progressMuted) state.progressPaused = false;
+      const body = snapshot || (state.busy ? "当前任务刚启动，还没有可汇报的进度。" : "当前没有正在运行的任务。");
       await replyTo(
         api,
         state,
         msg.openid,
-        snapshot || (state.busy ? "当前任务刚启动，还没有可汇报的进度。" : "当前没有正在运行的任务。"),
+        state.progressMuted ? `${body}\n（自动汇报已暂停，发 /progress on 恢复）` : body,
       );
       return;
     }
@@ -774,7 +823,7 @@ export async function handleMessage(
       // 忙碌时问「进度」不该排队，直接回当前进度并恢复自动推送
       if (RE_PROGRESS_QUERY.test(msg.content.trim())) {
         const snapshot = state.progress.summary();
-        state.progressPaused = false;
+        if (!state.progressMuted) state.progressPaused = false;
         await replyTo(api, state, msg.openid, snapshot || "任务刚启动，还没有可汇报的进度。");
         return;
       }
@@ -845,9 +894,9 @@ function stopProgressTimer(state: State) {
   }
 }
 
-/** 推一条进度摘要；失败就暂停自动推送（用户问一次即恢复） */
+/** 推一条进度摘要；失败就暂停自动推送（用户问一次即恢复）；手动暂停（/progress off）管到底 */
 async function pushProgress(state: State, reason: "tick" | "ask"): Promise<boolean> {
-  if (reason === "tick" && state.progressPaused) return false;
+  if (reason === "tick" && (state.progressPaused || state.progressMuted)) return false;
   const api = state.api;
   const openid = state.currentOpenid ?? state.lastOpenid;
   if (!api || !openid || !state.busy || !state.progress.running) return false;
@@ -861,19 +910,75 @@ async function pushProgress(state: State, reason: "tick" | "ask"): Promise<boole
   return ok;
 }
 
+/** 自动汇报当前状态的人话描述（/status 用） */
+function describeProgressMode(state: State): string {
+  const cfg = state.cfg?.progress;
+  if (state.progressMuted) return "已暂停（本会话，发 /progress on 恢复）";
+  if (cfg?.enabled === false) return "未启用（配置 progress.enabled=false）";
+  if (state.progressPaused) return "推送失败已静默，发 /progress 恢复";
+  const ms = Number.isFinite(cfg?.intervalMs) && (cfg?.intervalMs ?? 0) >= 50 ? cfg!.intervalMs : 15000;
+  return `开启（每 ${Math.round(ms / 1000)}s）`;
+}
+
+/** /progress 的子命令：暂停 / 恢复自动汇报 */
+const MUTE_ARGS = new Set([
+  "off",
+  "pause",
+  "stop",
+  "mute",
+  "关",
+  "关闭",
+  "关掉",
+  "停",
+  "停止",
+  "暂停",
+  "暂停汇报",
+  "停止汇报",
+]);
+const UNMUTE_ARGS = new Set([
+  "on",
+  "resume",
+  "start",
+  "unmute",
+  "开",
+  "开启",
+  "打开",
+  "恢复",
+  "继续",
+  "恢复汇报",
+  "开启汇报",
+  "继续汇报",
+]);
+
+/** 不带斜杠的「暂停汇报」类说法（整句匹配，避免误伤正常聊天） */
+const RE_REPORTS_OFF =
+  /^(?:请|帮我|给我)?\s*(?:暂停|停止|关闭|关掉|别|不要|别再)(?:自动)?(?:的)?(?:进度汇报|进度|进展|汇报|推送|播报|报告)(?:上报|推送|汇报)?(?:了|吧)?$/;
+const RE_REPORTS_ON =
+  /^(?:请|帮我|给我)?\s*(?:恢复|继续|开启|打开|开始)(?:自动)?(?:的)?(?:进度汇报|进度|进展|汇报|推送|播报|报告)(?:上报|推送|汇报)?(?:吧)?$/;
+
+/** 不带斜杠的进度问询：「进度」「当前进度」「现在进展」（可带子命令） */
+const BARE_PROGRESS_RE = /^(?:progress|(?:当前|现在|目前)?的?(?:进度|进展))(?:\s+([\s\S]*))?$/i;
+
 function parseCommand(text: string): { name: "reset" | "status" | "help" | "queue" | "progress"; args: string } | null {
   // 注意：/new 现在属于 pi 的内置命令（由 slash 路由接管，真的开新会话），
   // 本地的「清缓冲/清审批记忆」改名为 /reset。
   // 斜杠形式：全部内置指令；不带斜杠时只接受明确表达「进度」的词，避免把聊天里的 "p" / "status" 误判成命令
-  const m = /^\/(reset|status|help|queue|q|progress|p)(?:\s+([\s\S]*))?$/i.exec(text.trim())
-    ?? /^(progress|进度|进展)(?:\s+([\s\S]*))?$/i.exec(text.trim());
-  if (!m) return null;
-  const raw = m[1].toLowerCase();
-  const name = raw === "q" ? "queue" : raw === "p" || raw === "进度" || raw === "进展" ? "progress" : raw;
-  return {
-    name: name as "reset" | "status" | "help" | "queue" | "progress",
-    args: (m[2] ?? "").trim(),
-  };
+  const t = text.trim();
+  const slash = /^\/(reset|status|help|queue|q|progress|p)(?:\s+([\s\S]*))?$/i.exec(t);
+  if (slash) {
+    const raw = slash[1].toLowerCase();
+    const name = raw === "q" ? "queue" : raw === "p" ? "progress" : raw;
+    return {
+      name: name as "reset" | "status" | "help" | "queue" | "progress",
+      args: (slash[2] ?? "").trim(),
+    };
+  }
+  // 裸文本：「进度」「当前进度」→ 看一次；「暂停汇报」「恢复汇报」→ 开关
+  const bare = BARE_PROGRESS_RE.exec(t);
+  if (bare) return { name: "progress", args: (bare[1] ?? "").trim() };
+  if (RE_REPORTS_OFF.test(t)) return { name: "progress", args: "off" };
+  if (RE_REPORTS_ON.test(t)) return { name: "progress", args: "on" };
+  return null;
 }
 
 /** /queue [clear|drop <编号>] */
