@@ -9,12 +9,21 @@ const OP_RESUME = 6;
 const OP_HELLO = 10;
 const OP_HEARTBEAT_ACK = 11;
 
+export interface QQAttachment {
+  /** 签名下载地址（带 rkey，有效期很短，收到就要下） */
+  url: string;
+  /** content_type：image/*、audio/*、video/*、file…；缺省时按扩展名推断 */
+  contentType: string;
+  filename?: string;
+  size?: number;
+}
+
 export interface QQMessage {
   openid: string;
   content: string;
   msgId: string;
   timestamp: number;
-  attachments: { url: string }[];
+  attachments: QQAttachment[];
   quotedText?: string;
 }
 
@@ -197,22 +206,43 @@ export class QQGateway {
       return;
     }
     if (t === "C2C_MESSAGE_CREATE") {
-      log("[gateway] C2C 原始数据:", JSON.stringify(d).slice(0, 600));
       const rawAttachments = Array.isArray(d.attachments) ? d.attachments : [];
+      const attachments = rawAttachments
+        .filter((a: any) => !!a && typeof a === "object")
+        // 语音消息常常只给 voice_wav_url；其余附件用 url
+        .map((a: any) => ({
+          url: String(a.url ?? a.voice_wav_url ?? "").trim(),
+          contentType: String(a.content_type ?? a.contentType ?? "").trim(),
+          filename: a.filename ? String(a.filename) : undefined,
+          size: Number.isFinite(Number(a.size)) ? Number(a.size) : undefined,
+        }))
+        .filter((a: any) => a.url);
+      // 下载地址带 rkey（临时凭据），日志只留类别与来源主机
+      log(
+        "[gateway] C2C 消息 openid=",
+        String(d.author?.user_openid ?? d.author?.id ?? d.openid ?? ""),
+        "content=",
+        String(d.content ?? "").slice(0, 80),
+        "attachments=",
+        attachments.length,
+        attachments.length > 0
+          ? attachments
+              .map((a: any) => {
+                try {
+                  return new URL(a.url).host;
+                } catch {
+                  return "?";
+                }
+              })
+              .join(",")
+          : "",
+      );
       this.opts.message({
         openid: String(d.author?.user_openid ?? d.author?.id ?? d.openid ?? ""),
         content: String(d.content ?? ""),
         msgId: String(d.id ?? d.msg_id ?? ""),
         timestamp: Date.parse(String(d.timestamp ?? "")) || Date.now(),
-        attachments: rawAttachments
-          .filter((a: any) => !!a && typeof a === "object")
-          .filter(
-            (a: any) =>
-              String(a.content_type ?? a.contentType ?? "") === "image" ||
-              String(a.url ?? "").match(/\.(png|jpe?g|gif|webp)/i),
-          )
-          .map((a: any) => ({ url: String(a.url ?? "") }))
-          .filter((a: any) => a.url),
+        attachments,
         quotedText: undefined,
       });
     }

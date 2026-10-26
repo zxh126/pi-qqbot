@@ -11,6 +11,10 @@ export interface SendOptions {
   format?: "text" | "markdown";
 }
 
+export interface MediaSendOptions {
+  msgId?: string;
+}
+
 export class QQApi {
   private queue: Promise<void> = Promise.resolve();
   private seqCounters = new Map<string, number>();
@@ -19,6 +23,13 @@ export class QQApi {
 
   sendC2C(openid: string, content: string, options: SendOptions = {}): Promise<void> {
     const task = this.queue.then(() => this.doSend(openid, content, options));
+    this.queue = task.catch(() => {});
+    return task;
+  }
+
+  /** 发富媒体（msg_type=7）：fileInfo 来自 `/v2/users/{openid}/files` 的上传结果 */
+  sendC2CMedia(openid: string, fileInfo: string, options: MediaSendOptions = {}): Promise<void> {
+    const task = this.queue.then(() => this.doMedia(openid, fileInfo, options));
     this.queue = task.catch(() => {});
     return task;
   }
@@ -50,6 +61,21 @@ export class QQApi {
       if (!res.ok) throw new Error(`sendC2C failed: HTTP ${res.status} ${await res.text()}`);
       return;
     }
+  }
+
+  private async doMedia(openid: string, fileInfo: string, options: MediaSendOptions): Promise<void> {
+    let msgId = options.msgId;
+    let seq: number | undefined;
+    if (msgId) {
+      seq = this.nextSeq(msgId);
+      if (seq === undefined) msgId = undefined; // 被动额度用尽 → 主动消息
+    }
+    const body: any = { msg_type: 7, media: { file_info: fileInfo } };
+    if (msgId && seq !== undefined) {
+      body.msg_id = msgId;
+      body.msg_seq = seq;
+    }
+    await this.postWithRetry(openid, body);
   }
 
   private async doSend(openid: string, content: string, options: SendOptions): Promise<void> {

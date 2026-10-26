@@ -23,16 +23,32 @@ interface PendingApproval {
   resolve: (decision: ApproveDecision) => void;
 }
 
-/** 「以后都同意」类表达 */
+/**
+ * 「以后都同意」类表达。
+ *
+ * 这些正则全部要求**整句匹配**（parseReply 里先归一化再卡长度）：
+ * 用户把审批提示整段引回来、或写了「你这句话里说『取消自动同意』」时，
+ * 不能把文案里的词当成指令执行。
+ */
 const RE_ALWAYS =
-  /(以后|之后|今后|一直|全都|全部|都)\s*(同意|允许|批准|放行)|别再(问|烦|提示)|always\s*(allow|yes)/i;
-/** 「取消自动同意」类表达（含「以后都不同意」） */
+  /^(?:(?:以后|之后|今后|一直|全都|全部|都)\s*(?:都)?\s*(?:同意|允许|批准|放行)|别再(?:问|烦|提示)了?|always\s*(?:allow|yes))$/i;
+/** 「取消自动同意」类表达（含「以后都不同意」），同样要求整句 */
 const RE_REVOKE =
-  /(取消|关闭|结束|停止)\s*自动同意|^恢复审批$|(以后|之后|今后|都|全部)\s*不(同意|允许|批准|放行)/;
+  /^(?:(?:取消|关闭|结束|停止)\s*自动同意|恢复审批|(?:以后|之后|今后|都|全部)\s*(?:都)?\s*不(?:同意|允许|批准|放行))$/;
 /** 「停止」终止本轮（index.ts 里同时会 abort 当前 run） */
 const RE_TERMINATE = /^停止$/;
 /** 带或不带编号的批准/拒绝 */
 const RE_DECIDE = /^(同意|批准|放行|允许|allow|拒绝|驳回|deny)\s*(\d+)?$/i;
+
+/** 整句长度上限：超过它就是聊天（比如引用了审批提示），不是审批回复 */
+const MAX_REPLY_CHARS = 12;
+
+/** 去掉空白与常见标点/引号，把「同意 2。」和「\"同意2\"」归一成「同意2」 */
+function normalizeReply(text: string): string {
+  return String(text ?? "")
+    .replace(/[\s\u3000]+/g, "")
+    .replace(/[，。！？、,.!?;；:：…~～"'“”‘’「」『』()（）\[\]【】]/g, "");
+}
 
 export class Approver {
   private pending = new Map<number, PendingApproval>();
@@ -76,13 +92,16 @@ export class Approver {
     return { seq, done };
   }
 
-  render(seq: number): string {
+  /**
+   * 审批提示。默认两三行就够：用户反馈过「太长」；
+   * strict 用于每次都要单独确认的工具（发文件），所以不提「以后都同意」。
+   */
+  render(seq: number, opts: { strict?: boolean } = {}): string {
     const item = this.pending.get(seq);
-    return [
-      `[审批 #${seq}] ${item?.summary ?? ""}`,
-      `回复「同意 ${seq}」批准，「拒绝 ${seq}」拒绝，「停止」（/cancel）中断本轮任务。`,
-      `要本会话内全部放行，回复「以后都同意」（可用「取消自动同意」关闭）。`,
-    ].join("\n");
+    const hint = opts.strict
+      ? `回「同意 ${seq}」或「拒绝 ${seq}」，需单独确认。`
+      : `回「同意 ${seq}」或「拒绝 ${seq}」；想全部放行回「以后都同意」。`;
+    return [`[审批 #${seq}] ${item?.summary ?? ""}`, hint].join("\n");
   }
 
   /** 最早（编号最小）的待审批请求 */
@@ -95,8 +114,10 @@ export class Approver {
   }
 
   parseReply(text: string): ParsedReply | null {
-    const t = text.trim();
-    if (!t) return null;
+    const raw = String(text ?? "").trim();
+    if (!raw) return null;
+    const t = normalizeReply(raw);
+    if (!t || t.length > MAX_REPLY_CHARS) return null;
     if (RE_REVOKE.test(t)) return { decision: "revoke" };
     if (RE_ALWAYS.test(t)) return { decision: "always" };
     if (RE_TERMINATE.test(t)) return { decision: "terminate" };

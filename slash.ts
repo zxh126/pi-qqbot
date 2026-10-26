@@ -45,7 +45,20 @@ export function parseSlash(text: string): SlashCommandText | null {
 	return { name: match[1]!.toLowerCase(), args: (match[2] ?? "").trim(), raw: text.trim() };
 }
 
-export type BridgeSub = "reload" | "new" | "compact" | "quit" | "session" | "name" | "model" | "thinking" | "tree" | "fork" | "clone" | "resume";
+export type BridgeSub =
+	| "reload"
+	| "new"
+	| "compact"
+	| "quit"
+	| "session"
+	| "name"
+	| "model"
+	| "thinking"
+	| "tree"
+	| "fork"
+	| "clone"
+	| "resume"
+	| "sendfile";
 
 interface Takeover {
 	sub: string;
@@ -75,6 +88,7 @@ export const TAKEOVER: Readonly<Record<string, Takeover>> = {
 	fork: { sub: "list fork", needsIdle: true, hint: "从某条历史用户消息分叉（回编号选择）" },
 	resume: { sub: "list resume", needsIdle: true, hint: "切换到本项目的另一个会话（回编号选择）" },
 	clone: { sub: "clone", selfDestroying: true, needsIdle: true, hint: "在当前叶子位置复制会话" },
+	sendfile: { sub: "sendfile", needsArgs: true, hint: "把本机文件发送到你的 QQ" },
 };
 
 /** pi built-ins that the extension API cannot reach at all. */
@@ -158,6 +172,8 @@ export type RouteResult = "dispatched" | "handled" | "text";
 const allowed = (cfg: CommandConfig, name: string): boolean => {
 	if (name === "reload") return cfg.allowReload;
 	if (name === "quit") return cfg.allowQuit;
+	// 发文件不属于会话操作：由 files.enabled + QQ 审批把关
+	if (name === "sendfile") return true;
 	return cfg.allowSession;
 };
 

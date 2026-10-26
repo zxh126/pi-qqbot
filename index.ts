@@ -1,4 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { defineTool } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { loadAccounts, pinnedAccountName, type QQBotAccount, type QQBotConfig } from "./config";
 import {
   REST_BASE_PROD,
@@ -8,7 +10,26 @@ import {
   APPROVAL_TIMEOUT_MS,
   DISPATCH_RETRY_MS,
   CANCEL_SETTLE_GRACE_MS,
+  DEFAULT_ATTACHMENT_MAX_BYTES,
+  DEFAULT_ATTACHMENT_MAX_FILES,
+  DEFAULT_ATTACHMENT_MAX_PER_MESSAGE,
+  DEFAULT_ATTACHMENT_RETENTION_HOURS,
+  DEFAULT_SEND_MAX_BYTES,
 } from "./constants";
+import {
+  defaultAttachmentDir,
+  renderAttachmentAck,
+  renderAttachmentFailureLines,
+  renderAttachmentLines,
+  saveIncoming,
+  sweepAttachmentDir,
+  type AttachmentConfig,
+} from "./attachment";
+import {
+  explainUploadError,
+  mediaKindLabel,
+  uploadRichMedia,
+} from "./qq/upload";
 import { log, configureLog } from "./logger";
 import { claimAny, startClaimRetry, reserveBeforeRelease, readOwner, type Claim } from "./lock";
 import { AuthManager } from "./qq/auth";
@@ -21,6 +42,11 @@ import { ProgressTracker } from "./progress";
 import { redactSecrets } from "./redact";
 import { ReplyBuffer } from "./stream-buffer";
 import { splitText } from "./util/chunk";
+
+/** 发送本机文件的工具名 */
+const QQ_SEND_FILE_TOOL = "qq_send_file";
+/** 外发文件必须审批：不受配置 approve.tools 影响，也不吃「以后都同意」/会话内记忆 */
+const FORCE_APPROVAL_TOOLS = new Set<string>([QQ_SEND_FILE_TOOL]);
 
 interface State {
   cfg: QQBotConfig | null;
@@ -69,6 +95,12 @@ interface State {
   progressMuted: boolean;
   /** 最终答案发送失败时缓存，下一条消息时补发 */
   undelivered: { openid: string; text: string } | null;
+  /** 附件下载 401/403 时重试用的凭据（接入后由 applyClaim 注入） */
+  getToken: (() => Promise<string>) | null;
+  /** 仅测试用：替换附件落盘时的 fetch */
+  attachmentFetch: typeof fetch | null;
+  /** 当前 bot 的 REST 基址（发文件用） */
+  restBase: string | null;
 }
 
 /** 扩展运行所需的状态（导出只为测试用） */
@@ -99,6 +131,9 @@ export function createInitialState(): State {
     progressPaused: false,
     progressMuted: false,
     undelivered: null,
+    getToken: null,
+    attachmentFetch: null,
+    restBase: null,
     account: null,
     candidates: [],
     claimNote: null,
@@ -201,24 +236,28 @@ export default function (
     const toolName: string = ev.toolName ?? "tool";
     const cfg = state.cfg;
 
-    // 判断是否需要审批：配置的 tools 列表 + destructiveHint 兑底
+    // 判断是否需要审批：配置的 tools 列表 + destructiveHint 兑底 + 强制审批工具（外发文件）
     const allTools = (pi.getAllTools() ?? []) as any[];
     const toolMeta = allTools.find((t) => t.name === toolName);
     const destructive = toolMeta?.annotations?.destructiveHint === true;
-    const needsApproval = cfg.approve.tools.includes(toolName) || destructive;
+    const forced = FORCE_APPROVAL_TOOLS.has(toolName);
+    const needsApproval = forced || cfg.approve.tools.includes(toolName) || destructive;
     if (!needsApproval) return; // 放行
 
-    // 会话级自动同意（用户回复过「以后都同意」）：本会话内直接放行，不落盘、不跨会话
-    if (state.approver.autoAllowed) {
-      log("[approve] 自动同意放行:", toolName);
-      return;
-    }
+    // 强制审批的工具（发送文件）每次都问：不吃「以后都同意」，也不吃会话内记住的决策
+    if (!forced) {
+      // 会话级自动同意（用户回复过「以后都同意」）：本会话内直接放行，不落盘、不跨会话
+      if (state.approver.autoAllowed) {
+        log("[approve] 自动同意放行:", toolName);
+        return;
+      }
 
-    // 会话内已记住的决策
-    const remembered = cfg.approve.remember ? state.approver.isRemembered(toolName) : undefined;
-    if (remembered === "allow") return; // 已记住放行
-    if (remembered === "block") return { block: true, reason: `QQ 用户已拒绝 ${toolName}` };
-    if (remembered === "terminate") return { block: true, terminate: true, reason: "已停止" };
+      // 会话内已记住的决策
+      const remembered = cfg.approve.remember ? state.approver.isRemembered(toolName) : undefined;
+      if (remembered === "allow") return; // 已记住放行
+      if (remembered === "block") return { block: true, reason: `QQ 用户已拒绝 ${toolName}` };
+      if (remembered === "terminate") return { block: true, terminate: true, reason: "已停止" };
+    }
 
     const summary = summarizeTool(ev);
     log("[approve] 工具需要审批:", summary);
@@ -226,11 +265,13 @@ export default function (
       // 超时通知
       state.api?.sendC2C(openid, `审批 #${seq} 已超时，已自动拒绝。`).catch(() => {});
     });
-    await state.api.sendC2C(openid, state.approver.render(seq)).catch(() => {});
+    await state.api
+      .sendC2C(openid, state.approver.render(seq, { strict: forced }))
+      .catch(() => {});
     const decision = await done;
 
     if (decision === "allow") {
-      if (cfg.approve.remember) state.approver.remember(toolName, "allow");
+      if (!forced && cfg.approve.remember) state.approver.remember(toolName, "allow");
       log("[approve] 用户批准 #", seq);
       return;
     }
@@ -244,7 +285,7 @@ export default function (
       return { block: true, reason: `QQ 审批超时（#${seq}）：${summary}` };
     }
     // block（用户显式拒绝）
-    if (cfg.approve.remember) state.approver.remember(toolName, "block");
+    if (!forced && cfg.approve.remember) state.approver.remember(toolName, "block");
     log("[approve] 用户拒绝 #", seq);
     return { block: true, reason: `QQ 用户拒绝了 ${summary}` };
   });
@@ -338,6 +379,22 @@ export default function (
       const restBase = cfg.sandbox ? REST_BASE_SANDBOX : REST_BASE_PROD;
       const api = new QQApi({ restBase, getToken: () => auth.getToken() });
       state.api = api;
+      state.getToken = () => auth.getToken();
+      state.restBase = restBase;
+
+      // 顺手清掉上一轮留下的临时附件（失败不影响启动）
+      const attCfg = attachmentConfig(cfg);
+      if (attCfg.enabled) {
+        const attDir = attCfg.dir || defaultAttachmentDir(cfg.appId);
+        void sweepAttachmentDir(attDir, {
+          retentionHours: attCfg.retentionHours,
+          maxFiles: attCfg.maxFiles,
+        })
+          .then((r) => {
+            if (r.removed > 0) log("[attachment] 清理临时附件", r.removed, "个", `(dir=${attDir})`);
+          })
+          .catch((e) => log("[attachment] 清理失败:", String(e).slice(0, 160)));
+      }
 
       if (options?.disableGateway) {
         log("[setup] 测试模式：跳过 QQ 网关");
@@ -458,6 +515,8 @@ export default function (
     state.releaseLock = null;
     state.gateway = null;
     state.api = null;
+    state.getToken = null;
+    state.restBase = null;
     state.account = null;
   });
 
@@ -466,13 +525,24 @@ export default function (
   // 而 reload()/newSession() 又必须拿到 ExtensionCommandContext。于是注册一个扩展
   // 命令，QQ 侧收到 /reload 时改派 /qq reload，就能在合法的命令上下文里执行。
   pi.registerCommand("qq", {
-    description: "pi-qqbot 内部桥接：/qq <reload|new|compact|quit|session|name|model|thinking> [args]",
+    description:
+      "pi-qqbot 内部桥接：/qq <reload|new|compact|quit|session|name|model|thinking|sendfile> [args]",
     handler: async (args, ctx) => {
       const trimmed = args.trim();
       const space = trimmed.indexOf(" ");
       const sub = (space === -1 ? trimmed : trimmed.slice(0, space)).toLowerCase();
       const rest = (space === -1 ? "" : trimmed.slice(space + 1)).trim();
       const reply = (text: string) => state.bridgeReply?.(text);
+      // 发本机文件不需要命令上下文，先于 runBridge 处理
+      if (sub === "sendfile") {
+        try {
+          reply(await sendFileToQQ(state, rest));
+        } catch (e) {
+          log("[/qq] sendfile 失败:", String(e));
+          reply(`发送失败：${explainUploadError(e)}`);
+        }
+        return;
+      }
       try {
         await runBridge(sub, rest, ctx, pi, reply, state);
       } catch (e) {
@@ -481,6 +551,29 @@ export default function (
       }
     },
   });
+
+  // ---- 工具：把本机文件发到 QQ ----
+  // 外发文件属于数据出境，必须在 QQ 里审批（见 FORCE_APPROVAL_TOOLS）。
+  pi.registerTool(
+    defineTool({
+      name: QQ_SEND_FILE_TOOL,
+      label: "Send file to QQ",
+      description:
+        "把本机上已有的文件发送到当前 QQ 对话（对方收到可下载的文件卡片/图片/视频/语音）。" +
+        "只在用户明确要求把某个文件发给他时使用；path 必须是本机绝对路径。" +
+        "发送前会先在 QQ 里自动申请审批，用户同意后才会真正上传。",
+      parameters: Type.Object({
+        path: Type.String({ description: "本机文件的绝对路径，例如 D:\\docs\\report.pdf" }),
+        name: Type.Optional(
+          Type.String({ description: "在 QQ 里显示的文件名（含扩展名），默认用原文件名" }),
+        ),
+      }),
+      async execute(_toolCallId: string, params: any) {
+        const text = await sendFileToQQ(state, String(params?.path ?? ""), params?.name ? String(params.name) : undefined);
+        return { content: [{ type: "text", text }], details: { tool: QQ_SEND_FILE_TOOL } };
+      },
+    }),
+  );
 }
 
 /** 取消/停止这类「打断当前任务」的表达 */
@@ -496,6 +589,70 @@ const RE_CANCEL =
 
 function isCancelIntent(text: string): boolean {
   return RE_CANCEL.test(text.trim());
+}
+
+/** files 配置兜底：老配置 / 测试里可能没这个键 */
+function filesConfig(cfg: QQBotConfig): { enabled: boolean; maxBytes: number } {
+  const raw = (cfg as any)?.files;
+  return {
+    enabled: raw?.enabled ?? true,
+    maxBytes: Number(raw?.maxBytes ?? DEFAULT_SEND_MAX_BYTES),
+  };
+}
+
+/**
+ * 把本机文件发到当前 QQ 对话。
+ * 工具（qq_send_file）与 `/sendfile` 命令共用；失败抛异常，文案由 explainUploadError 翻译。
+ */
+async function sendFileToQQ(state: State, filePath: string, displayName?: string): Promise<string> {
+  const cfg = state.cfg;
+  if (!cfg) throw new Error("还没有接入 QQ bot（会话未就绪）");
+  const files = filesConfig(cfg);
+  if (!files.enabled) throw new Error("发送文件已关闭（配置 files.enabled=false）");
+  const openid = state.currentOpenid ?? state.lastOpenid;
+  if (!openid || !state.api) throw new Error("没有 QQ 会话目标（先让用户从 QQ 发一条消息）");
+  if (!state.restBase || !state.getToken) throw new Error("QQ 凭据未就绪");
+
+  const raw = String(filePath ?? "")
+    .trim()
+    .replace(/^["']|["']$/g, "")
+    .trim();
+  if (!raw) throw new Error("缺少文件路径（用法：/sendfile <绝对路径>）");
+
+  const media = await uploadRichMedia({
+    restBase: state.restBase,
+    openid,
+    getToken: state.getToken,
+    filePath: raw,
+    fileName: displayName,
+    maxBytes: files.maxBytes,
+    log,
+    onProgress: (done, total) => log("[send] 分片", done, "/", total),
+  });
+
+  const ref = state.passiveRefs.get(openid);
+  const usePassive = !!ref && Date.now() - ref.receivedAt < PASSIVE_WINDOW_MS;
+  await state.api.sendC2CMedia(openid, media.fileInfo, usePassive ? { msgId: ref.msgId } : {});
+  log("[send] 已发出", media.fileName, media.size, "bytes", `type=${media.fileType}`);
+  return `已发送「${media.fileName}」（${formatSize(media.size)}，${mediaKindLabel(media.fileType)}）`;
+}
+
+function formatSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "?";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+}
+function attachmentConfig(cfg: QQBotConfig): AttachmentConfig {
+  const raw = (cfg as any)?.attachments;
+  return {
+    enabled: raw?.enabled ?? true,
+    dir: String(raw?.dir ?? "").trim(),
+    maxBytes: Number(raw?.maxBytes ?? DEFAULT_ATTACHMENT_MAX_BYTES),
+    maxPerMessage: Number(raw?.maxPerMessage ?? DEFAULT_ATTACHMENT_MAX_PER_MESSAGE),
+    retentionHours: Number(raw?.retentionHours ?? DEFAULT_ATTACHMENT_RETENTION_HOURS),
+    maxFiles: Number(raw?.maxFiles ?? DEFAULT_ATTACHMENT_MAX_FILES),
+  };
 }
 
 /** 派发失败时最多重试几次（通常是 pi 上一轮还没收尾） */
@@ -733,6 +890,50 @@ export async function handleMessage(
     }
     state.passiveRefs.set(msg.openid, { msgId: msg.msgId, receivedAt: Date.now() });
 
+    // ---- 附件落盘：图片 / 语音 / 视频 / 文档 / 压缩包 / 普通文件 ----
+    // 落盘后拼成「图片路径 <path>」这类标记行交给 pi；有附件时绕过 picker/指令/审批路由
+    const attachments = msg.attachments ?? [];
+    const hasAttachment = attachments.length > 0;
+    let incoming = msg.content;
+    if (hasAttachment) {
+      const acc = attachmentConfig(cfg);
+      if (!acc.enabled) {
+        const names = attachments.map((a, i) => a.filename || `附件 ${i + 1}`).join("、");
+        log("[attachment] 已被配置忽略", attachments.length, "个附件");
+        await replyTo(
+          api,
+          state,
+          msg.openid,
+          `已忽略 ${attachments.length} 个附件（配置 attachments.enabled=false）：${names}。本次只处理文字内容。`,
+        );
+        if (!msg.content.trim()) return; // 纯附件 + 已忽略：不给 pi 送空消息
+      } else {
+        const dir = acc.dir || defaultAttachmentDir(cfg.appId);
+        const { saved, failed } = await saveIncoming(attachments, {
+          dir,
+          maxBytes: acc.maxBytes,
+          maxPerMessage: acc.maxPerMessage,
+          fetchFn: state.attachmentFetch ?? undefined,
+          credential: state.getToken,
+          prefix: msg.msgId,
+        });
+        log(
+          "[attachment] 落盘",
+          saved.length,
+          "个，失败",
+          failed.length,
+          "个 →",
+          saved.map((s) => `${s.kind}:${s.name}`).join(", ") || "(无)",
+        );
+        const ack = renderAttachmentAck(saved, failed);
+        if (ack) await replyTo(api, state, msg.openid, ack);
+        incoming = [msg.content.trim(), ...renderAttachmentLines(saved), ...renderAttachmentFailureLines(failed)]
+          .filter(Boolean)
+          .join("\n");
+        if (!incoming) return; // 全部失败且无正文：已经回执过，不再送空消息
+      }
+    }
+
     // 上一条最终答案没发出去（配额耗尽）：先补发
     if (state.undelivered && state.undelivered.openid === msg.openid) {
       const pending = state.undelivered;
@@ -745,8 +946,8 @@ export async function handleMessage(
       }
     }
 
-    // 待选择的编号回复（/tree、/fork、/resume 之后）
-    if (state.picker) {
+    // 待选择的编号回复（/tree、/fork、/resume 之后）；带附件时不当作编号选择
+    if (!hasAttachment && state.picker) {
       if (pickerExpired(state.picker)) {
         state.picker = null;
       } else if (state.picker.openid === msg.openid) {
@@ -788,7 +989,9 @@ export async function handleMessage(
     state.bridgeReply = (text: string) => {
       void replyTo(api, state, msg.openid, text);
     };
-    const routed = await routeSlash(
+    const routed = hasAttachment
+      ? ("text" as const)
+      : await routeSlash(
       {
         listPiCommands: () => (pi.getCommands?.() ?? []) as { name: string; source?: string }[],
         dispatch: (text, options) => {
@@ -821,8 +1024,8 @@ export async function handleMessage(
     );
     if (routed !== "text") return;
 
-    // 远程审批回复优先
-    const parsed = state.approver.parseReply(msg.content.trim());
+    // 远程审批回复优先（带附件时不当作审批动作）
+    const parsed = hasAttachment ? null : state.approver.parseReply(msg.content.trim());
     if (parsed) {
       if (parsed.decision === "terminate") {
         const n = state.approver.terminateAll();
@@ -874,8 +1077,8 @@ export async function handleMessage(
       log("[msg] 审批类文本但无待审批，按普通消息处理");
     }
 
-    // 内置指令
-    const cmd = parseCommand(msg.content);
+    // 内置指令（带附件时绕过：附件消息一律当普通内容交给 pi）
+    const cmd = hasAttachment ? null : parseCommand(msg.content);
     if (cmd?.name === "help") {
       await replyTo(
         api,
@@ -888,6 +1091,7 @@ export async function handleMessage(
           "/queue — 查看队列；/queue clear 清空；/queue drop <编号> 删一条",
           "/reset — 清空回复缓冲、审批记忆与自动同意（不换会话；换会话发 /new）",
           "/cancel（或「取消」「停止」「停」）— 中断正在运行的任务并清空队列",
+          "/sendfile <路径> — 把本机文件发到你的 QQ（png/jpg/mp4/silk 直显，其余为文件卡片；外发需审批）",
           "只关进度推送：/progress off（或「别汇报了」「闭嘴」）；「停」是中断任务，不是静音",
           "/help — 帮助",
           "pi 的命令优先：/reload /new /compact /session /name /model /thinking，以及扩展命令、模板与 /skill:xxx。",
@@ -982,20 +1186,20 @@ export async function handleMessage(
     // 忙检查：单会话串行处理——忙碌时入队，当前任务结束后自动继续
     if (isBusy(state)) {
       // 忙碌时问「进度」不该排队，直接回当前进度并恢复自动推送
-      if (RE_PROGRESS_QUERY.test(msg.content.trim())) {
+      if (!hasAttachment && RE_PROGRESS_QUERY.test(msg.content.trim())) {
         const snapshot = state.progress.summary();
         if (!state.progressMuted) state.progressPaused = false;
         await replyTo(api, state, msg.openid, snapshot || "任务刚启动，还没有可汇报的进度。");
         return;
       }
-      await enqueueJob(api, state, msg.openid, msg.content);
+      await enqueueJob(api, state, msg.openid, incoming);
       return;
     }
 
     // ack
     await replyTo(api, state, msg.openid, "收到，正在处理");
 
-    startJob(pi, state, state.queue.mint(msg.openid, msg.content));
+    startJob(pi, state, state.queue.mint(msg.openid, incoming));
   } catch (e) {
     log("[msg] 处理失败:", String(e));
     await replyTo(api, state, msg.openid, `处理失败: ${String(e).slice(0, 200)}`).catch(() => {});
@@ -1251,6 +1455,8 @@ function summarizeTool(event: any): string {
       return `${event.toolName}: ${clip(input.path ?? input.file ?? input.filePath)}`;
     case "grep":
       return `${event.toolName}: ${clip(input.pattern)}`;
+    case "qq_send_file":
+      return `发送文件到 QQ: ${clip(input.path)}${input.name ? `（显示名 ${clip(input.name)}）` : ""}`;
     default:
       return `${event.toolName}: ${clip(JSON.stringify(input))}`;
   }

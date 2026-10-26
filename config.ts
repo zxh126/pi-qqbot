@@ -1,5 +1,12 @@
 import fs from "node:fs";
 import { CONFIG_PATH } from "./constants";
+import {
+  DEFAULT_ATTACHMENT_MAX_BYTES,
+  DEFAULT_ATTACHMENT_MAX_FILES,
+  DEFAULT_ATTACHMENT_MAX_PER_MESSAGE,
+  DEFAULT_ATTACHMENT_RETENTION_HOURS,
+  DEFAULT_SEND_MAX_BYTES,
+} from "./constants";
 import { DEFAULT_COMMANDS, type CommandConfig } from "./slash";
 import { DEFAULT_QUEUE_MAX } from "./queue";
 
@@ -24,6 +31,21 @@ export interface ProgressConfig {
   intervalMs: number;
 }
 
+export interface AttachmentConfig {
+  /** 是否接收附件并落盘（false = 只回一句忽略提示） */
+  enabled: boolean;
+  /** 落盘目录；空字符串 = 系统临时文件夹下的 pi-qqbot/<bot> */
+  dir: string;
+  /** 单个附件上限（字节） */
+  maxBytes: number;
+  /** 单条消息最多处理几个附件 */
+  maxPerMessage: number;
+  /** 临时文件保留时长（小时，启动时清理更早的） */
+  retentionHours: number;
+  /** 落盘目录内最多保留多少个文件（超出删最旧） */
+  maxFiles: number;
+}
+
 export interface QQBotConfig {
   appId: string;
   appSecret: string;
@@ -39,6 +61,17 @@ export interface QQBotConfig {
   queue: QueueConfig;
   /** 任务进度摘要推送 */
   progress: ProgressConfig;
+  /** 收到图片/语音/视频/文档/压缩包/普通文件时的落盘设置 */
+  attachments: AttachmentConfig;
+  /** 把本机文件发到 QQ */
+  files: FilesConfig;
+}
+
+export interface FilesConfig {
+  /** 是否允许把本机文件发到 QQ（关掉后工具与 /sendfile 都拒绝） */
+  enabled: boolean;
+  /** 单个文件上限（字节，默认 30MB；QQ 硬限 200MB） */
+  maxBytes: number;
 }
 
 /**
@@ -61,6 +94,8 @@ export interface QQBotsEntry {
   commands?: Partial<CommandConfig>;
   queue?: Partial<QueueConfig>;
   progress?: Partial<ProgressConfig>;
+  attachments?: Partial<AttachmentConfig>;
+  files?: Partial<FilesConfig>;
 }
 
 /** 校验并归一化后的账号（凭据 + 合并好的完整配置） */
@@ -133,6 +168,24 @@ export function resolveConfig(
       intervalMs: Number(
         envInterval ?? entry.progress?.intervalMs ?? file.progress?.intervalMs ?? DEFAULT_PROGRESS_MS,
       ),
+    },
+    attachments: {
+      enabled: entry.attachments?.enabled ?? file.attachments?.enabled ?? true,
+      dir: String(entry.attachments?.dir ?? file.attachments?.dir ?? "").trim(),
+      maxBytes: Number(
+        entry.attachments?.maxBytes ?? file.attachments?.maxBytes ?? DEFAULT_ATTACHMENT_MAX_BYTES,
+      ),
+      maxPerMessage: Number(
+        entry.attachments?.maxPerMessage ?? file.attachments?.maxPerMessage ?? DEFAULT_ATTACHMENT_MAX_PER_MESSAGE,
+      ),
+      retentionHours: Number(
+        entry.attachments?.retentionHours ?? file.attachments?.retentionHours ?? DEFAULT_ATTACHMENT_RETENTION_HOURS,
+      ),
+      maxFiles: Number(entry.attachments?.maxFiles ?? file.attachments?.maxFiles ?? DEFAULT_ATTACHMENT_MAX_FILES),
+    },
+    files: {
+      enabled: entry.files?.enabled ?? file.files?.enabled ?? true,
+      maxBytes: Number(entry.files?.maxBytes ?? file.files?.maxBytes ?? DEFAULT_SEND_MAX_BYTES),
     },
   };
 }

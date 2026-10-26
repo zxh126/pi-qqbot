@@ -44,6 +44,7 @@ function createFakePi() {
       return () => {};
     },
     registerCommand() {},
+    registerTool() {},
     getCommands() {
       return [
         // 不用 /usage：它属于 UI_ONLY 桥接（见 usage-bridge.test.mjs），这里要测的是普通扩展命令
@@ -86,6 +87,14 @@ function createFakePi() {
     async emit(event, ...args) {
       for (const handler of events.get(event) ?? []) await handler(...args);
     },
+    /** 跟 emit 一样派发，但把 handler 的返回值交回来（审批类事件靠返回值阻断） */
+    async call(event, ...args) {
+      for (const handler of events.get(event) ?? []) {
+        const result = await handler(...args);
+        if (result !== undefined) return result;
+      }
+      return undefined;
+    },
   };
   return { pi, dispatched, sendErrors };
 }
@@ -110,8 +119,23 @@ function makeCfg(overrides = {}) {
     approve: { tools: ["bash"], remember: false },
     commands: { passthrough: true, allowReload: false, allowQuit: false, allowSession: true },
     queue: { max: 3, ack: true },
+    attachments: { enabled: true, dir: path.join(tmpHome, "att"), maxBytes: 1024 * 1024, maxPerMessage: 5 },
     ...overrides,
   };
+}
+
+/** 假附件下载：同一字节内容，图片按 png 返回 */
+function createFakeAttachmentFetch(bytes = Buffer.from("img-bytes")) {
+  const calls = [];
+  const fetchFn = async (url, init = {}) => {
+    calls.push({ url, headers: init.headers ?? {} });
+    return new Response(bytes, {
+      status: 200,
+      headers: { "content-type": "image/png" },
+    });
+  };
+  fetchFn.calls = calls;
+  return fetchFn;
 }
 
 /** 一套测试环境：真实扩展代码 + 假 pi + 假 QQ */
@@ -125,6 +149,8 @@ function setup(cfgOverrides = {}) {
   state.cfg = cfg;
   state.api = api;
   state.queue.setLimit(cfg.queue.max);
+  const attachmentFetch = createFakeAttachmentFetch();
+  state.attachmentFetch = attachmentFetch;
 
   const ctx = { signal: { aborted: false }, aborted: false, abort() { this.aborted = true; this.signal.aborted = true; } };
 
@@ -137,9 +163,14 @@ function setup(cfgOverrides = {}) {
     dispatched,
     sendErrors,
     ctx,
-    /** 模拟 QQ 用户发一条消息 */
-    async say(content, openid = "user-1") {
-      await handleMessage(pi, state, api, cfg, { openid, content, msgId: `msg-${sent.length + 1}` });
+    /** 模拟 QQ 用户发一条消息（第三个参数是附件数组） */
+    async say(content, openid = "user-1", attachments = []) {
+      await handleMessage(pi, state, api, cfg, {
+        openid,
+        content,
+        msgId: `msg-${sent.length + 1}`,
+        attachments,
+      });
     },
     /** 模拟一轮 agent run：start → 流式文本 → settled */
     async run(replyText, { settle = true } = {}) {
@@ -400,6 +431,129 @@ test("run 已经启动后再报错不重试（避免重复执行）", async () =
   await env.pi.emit("agent_settled", { type: "agent_settled" });
   await flush();
   assert.equal(state.busy, false);
+});
+
+test("只发图片：落盘后把「图片路径」交给 pi，并回执", async () => {
+  const env = setup();
+  await env.say("", "user-1", [{ url: "https://gchat.qpic.cn/a", contentType: "image/png" }]);
+
+  assert.equal(env.dispatchedTexts().length, 1);
+  const text = env.dispatchedTexts()[0];
+  assert.match(text, /^图片路径 /, text);
+  const filePath = text.replace(/^图片路径 /, "");
+  assert.ok(fs.existsSync(filePath), filePath);
+  assert.equal(fs.readFileSync(filePath, "utf8"), "img-bytes");
+  assert.ok(
+    env.replies().some((t) => /已收到 1 个附件（图片 ×1）/.test(t)),
+    env.replies().join(" | "),
+  );
+  assert.equal(env.state.busy, true);
+});
+
+test("文字 + 文档：标记行拼在原文字后面", async () => {
+  const env = setup();
+  await env.say("看下这个文件", "user-1", [
+    { url: "https://x/a", contentType: "application/pdf", filename: "报告.pdf" },
+  ]);
+  const lines = env.dispatchedTexts()[0].split("\n");
+  assert.equal(lines[0], "看下这个文件");
+  assert.match(lines[1], /^文档路径 /);
+  assert.ok(lines[1].endsWith(".pdf"), lines[1]);
+});
+
+test("忙碌时收到的附件消息入队，出队后带路径派发", async () => {
+  const env = setup();
+  await env.say("长任务");
+  await env.say("", "user-1", [{ url: "https://x/a.mp4", contentType: "video" }]);
+  assert.equal(env.state.queue.size, 1);
+  assert.deepEqual(env.dispatchedTexts(), ["长任务"]);
+
+  await env.run("done");
+  await flush();
+  const second = env.dispatchedTexts()[1];
+  assert.match(second, /^视频路径 /, second);
+  assert.ok(fs.existsSync(second.replace(/^视频路径 /, "")));
+  env.state.queue.clear();
+});
+
+test("attachments.enabled=false：回忽略提示，纯附件不送 pi", async () => {
+  const env = setup({ attachments: { enabled: false, dir: path.join(tmpHome, "att-off") } });
+  await env.say("", "user-1", [{ url: "https://x/a.png", filename: "a.png" }]);
+  assert.equal(env.dispatchedTexts().length, 0);
+  assert.match(env.lastReply(), /已忽略 1 个附件（配置 attachments\.enabled=false）：a\.png/);
+
+  await env.say("帮我写个函数", "user-1", [{ url: "https://x/a.png" }]);
+  assert.deepEqual(env.dispatchedTexts(), ["帮我写个函数"]);
+});
+
+test("带附件时绕过斜杠命令，直接当普通内容交给 pi", async () => {
+  const env = setup();
+  await env.say("/status", "user-1", [{ url: "https://x/a.png", contentType: "image/png" }]);
+  assert.equal(env.dispatchedTexts().length, 1);
+  assert.match(env.dispatchedTexts()[0], /^\/status\n图片路径 /);
+  assert.ok(!env.replies().some((t) => /状态: /.test(t)), "不应执行 /status");
+});
+
+test("附件下载失败：正文照发，并在文本与回执里标注失败", async () => {
+  const env = setup();
+  env.state.attachmentFetch = async () => new Response("boom", { status: 500 });
+  await env.say("看看", "user-1", [{ url: "https://x/a.png", filename: "a.png" }]);
+  const text = env.dispatchedTexts()[0];
+  assert.match(text, /^看看\n附件下载失败：a\.png（下载失败 HTTP 500）/);
+  assert.ok(env.replies().some((t) => /附件下载失败：a\.png/.test(t)), env.replies().join(" | "));
+});
+
+test("发送文件每次都要审批：不吃「以后都同意」和会话内记忆", async () => {
+  const env = setup();
+  const { state } = env;
+  await env.say("长任务");
+
+  // bash 走一次审批并回「以后都同意」→ 会话级自动同意 + 记住 allow
+  const bashCall = env.pi.call("tool_call", { toolName: "bash", input: { command: "echo hi" } }, env.ctx);
+  await flush();
+  assert.equal(state.approver.pendingCount, 1);
+  await env.say("以后都同意");
+  assert.equal(await bashCall, undefined);
+  assert.equal(state.approver.autoAllowed, true);
+
+  // 自动同意开着：bash 直接放行
+  assert.equal(
+    await env.pi.call("tool_call", { toolName: "bash", input: { command: "echo 2" } }, env.ctx),
+    undefined,
+  );
+  assert.equal(state.approver.pendingCount, 0);
+
+  // qq_send_file 仍然必须问
+  let settled = false;
+  const firstSend = env.pi
+    .call("tool_call", { toolName: "qq_send_file", input: { path: "D:\\a.pdf" } }, env.ctx)
+    .then((r) => {
+      settled = true;
+      return r;
+    });
+  await flush();
+  assert.equal(settled, false, "自动同意不能放行外发文件");
+  assert.equal(state.approver.pendingCount, 1);
+  assert.ok(
+    env.replies().some((t) => /需单独确认/.test(t)),
+    env.replies().join(" | "),
+  );
+
+  await env.say("同意");
+  assert.equal(await firstSend, undefined, "批准后放行");
+  assert.equal(state.approver.isRemembered("qq_send_file"), undefined, "不写会话内记忆");
+
+  // 第二次仍然要问，且拒绝后 block 文案对上
+  const secondSend = env.pi.call(
+    "tool_call",
+    { toolName: "qq_send_file", input: { path: "D:\\b.pdf" } },
+    env.ctx,
+  );
+  await flush();
+  assert.equal(state.approver.pendingCount, 1, "第二次仍然需要审批");
+  await env.say("拒绝");
+  assert.deepEqual(await secondSend, { block: true, reason: "QQ 用户拒绝了 发送文件到 QQ: D:\\b.pdf" });
+  assert.equal(state.approver.isRemembered("qq_send_file"), undefined, "拒绝也不写记忆");
 });
 
 // ---------------------------------------------------------------------------

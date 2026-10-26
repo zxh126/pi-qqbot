@@ -20,7 +20,9 @@ Bridge the **[Pi](https://pi.dev) coding agent** into QQ private (C2C) chats: se
 | **Progress reports** | While a run is in progress the bot posts a short progress summary (turns, tool calls, the tool currently running, tokens) every `progress.intervalMs` (default **15 s**). Ask at any time with `/progress` (aliases `/p`, 「进度」). `/progress off` pauses the automatic reports for the rest of the session, `/progress on` brings them back. If a report cannot be delivered the automatic reports stay quiet until you ask again. |
 | **Secret redaction** | Anything leaving the machine is scrubbed first — progress reports, approval prompts, queue previews and the log file: `Authorization` headers (incl. QQ bot tokens), `sk-…` / `ghp_…` / `npm_…` / `AKIA…` / JWTs / PEM blocks, `token=` / `password=` / `--api-key` values, URL `user:pass@`, and long high-entropy strings. |
 | **Multi-bot on one machine** | Put several QQ bots in one config (`qqbots: [...]`, see [docs/accounts.md](./docs/accounts.md)). Each pi process, in config order, claims the first bot that is not online yet and then verifies its credentials (a wrong secret releases the lock instead of squatting the slot); a process that finds every bot taken stays idle and rescans every 5 s, taking over as soon as one goes offline. A bot whose owner is merely reloading is never snatched (a 20 s reservation is left behind). The bot name is logged, shown in `/status` and prepended to the first QQ reply; taking over from another process also tells you the new working directory. |
-| **Built-in commands** | `/status`, `/queue`, `/progress` (+ `/progress off` / `on`), `/reset`, `/cancel`, `/help`. |
+| **Images & files** | Anything you attach in QQ is downloaded to a temp file and handed to pi as a marked line — `图片路径 <path>` for images, `语音路径` / `视频路径` / `文档路径` / `压缩包路径` / `文件路径` for the rest — and QQ gets a receipt with the counts and paths. pi's `read` tool can open the image, `bash` can process the file. |
+| **Send files to your QQ** | Ask the agent to send a file from the machine (`把 D:\docs\report.pdf 发给我`) or run `/sendfile <path>`; the bot uploads it in 5 MB chunks (QQ rich media) and sends it as an image / video / voice / file card. Images (png/jpg), videos (mp4) and voice (silk) render natively; everything else arrives as a downloadable file card. **Always approved in QQ first.** |
+| **Built-in commands** | `/status`, `/queue`, `/progress` (+ `/progress off` / `on`), `/reset`, `/cancel`, `/sendfile`, `/help`. |
 
 ## Install
 
@@ -50,6 +52,18 @@ Then create `~/.pi/agent/pi-qqbot.json`:
   "queue": {
     "max": 20,
     "ack": true
+  },
+  "attachments": {
+    "enabled": true,
+    "dir": "",
+    "maxBytes": 26214400,
+    "maxPerMessage": 10,
+    "retentionHours": 24,
+    "maxFiles": 200
+  },
+  "files": {
+    "enabled": true,
+    "maxBytes": 31457280
   }
 }
 ```
@@ -68,6 +82,14 @@ Then create `~/.pi/agent/pi-qqbot.json`:
 | `progress.intervalMs` | `15000` | Interval of those reports (env override: `PI_QQBOT_PROGRESS_MS`) |
 | `queue.max` | `20` | How many messages may wait while a task runs; `0` disables queueing (busy messages are refused as before) |
 | `queue.ack` | `true` | Reply to QQ when a queued [message](#queueing-while-busy) starts (the "queued" ack is always sent) |
+| `attachments.enabled` | `true` | Download attachments to temp files and pass their paths to pi; `false` = answer with an "ignored" notice and process the text only |
+| `attachments.dir` | `""` | Where to save them; empty = `<system temp>/pi-qqbot/<bot>` (Windows: `%LOCALAPPDATA%\Temp\pi-qqbot\…`) |
+| `attachments.maxBytes` | `26214400` | Per-attachment size limit (25 MB); larger ones are reported as failed, not downloaded |
+| `attachments.maxPerMessage` | `10` | How many attachments of one message are processed |
+| `attachments.retentionHours` | `24` | Files older than this are swept at session start |
+| `attachments.maxFiles` | `200` | Keep at most this many files in the directory (oldest are deleted) |
+| `files.enabled` | `true` | Allow sending local files to QQ (both the tool and `/sendfile`); `false` refuses |
+| `files.maxBytes` | `31457280` | Per-file limit for sending (30 MB; QQ hard limit is 200 MB) |
 
 Credentials can also come from the `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` environment variables (single-bot setup only).
 
@@ -101,7 +123,71 @@ Start pi, then message the bot in QQ; pi handles it and replies.
 | `/progress off` | **Pause automatic progress reports for the rest of the session** (aliases: `pause`, `stop`, `暂停`, 「暂停汇报」, 「关闭汇报」). Manual `/progress` still works, it just no longer resumes the timer |
 | `/progress on` | **Resume automatic progress reports** (aliases: `resume`, `start`, `恢复`, 「恢复汇报」, 「继续汇报」) |
 | `/cancel` | **Interrupt the task that is running right now** and empty the queue (aliases: `/stop`, `/abort`, 「取消」, 「停止」, 「中止」, 「终止」, 「算了」, 「停」, 「停下」, 「停一下」, 「别跑了」). Note: a bare 「停」 interrupts the *task*; to silence progress reports say 「别汇报了」/「闭嘴」 or `/progress off` |
+| `/sendfile <path>` | **Send a file from this machine to your QQ** (e.g. `/sendfile D:\docs\a.pdf`); QQ gets an image / video / voice / file card. Requires QQ-side approval when the agent initiates it |
 | `/help` | Show help |
+
+### Images and files from QQ
+
+Send a picture (or a document, an archive, a voice/video message) and the bot downloads it to a temp file,
+then hands pi a line with the path:
+
+```
+图片路径 C:\Users\you\AppData\Local\Temp\pi-qqbot\bot-340143\2026-02-11\msg-abc-1-103045.jpg
+```
+
+| Attachment | Line sent to pi |
+|---|---|
+| image | `图片路径 <path>` |
+| voice / audio | `语音路径 <path>` |
+| video | `视频路径 <path>` |
+| document (pdf, office, text, code… ) | `文档路径 <path>` |
+| archive (zip, rar, 7z, tar…) | `压缩包路径 <path>` |
+| anything else | `文件路径 <path>` |
+
+Your own text is kept as the first line, so `看下这个` + an image becomes
+`看下这个\n图片路径 C:\…\a.jpg` — one pi turn, paths included. QQ also gets a receipt such as
+`已收到 2 个附件（图片 ×1、文档 ×1），已存为临时文件并交给 pi：` followed by the paths; failed downloads are
+listed with the reason and the text is still delivered.
+
+Notes:
+
+- QQ's download URLs carry a short-lived `rkey`, so files are fetched the moment the message arrives.
+- A message that has attachments **bypasses** slash commands, approval parsing and the numbered picker — it is
+  always treated as ordinary content for pi (an attached `/status` is not executed).
+- Files are deleted by the `attachments.retentionHours` / `attachments.maxFiles` sweep at session start, so a
+  path handed to pi stays readable for the rest of the session (and usually a day).
+- On file names: only `[0-9a-zA-Z._-]` are kept, prefixed with the QQ message id.
+
+### Sending files to QQ
+
+Two ways to push a file from the machine to your chat:
+
+| Trigger | How |
+|---|---|
+| Natural language | `把 D:\docs\报告.pdf 发给我` — the agent calls the `qq_send_file` tool with the path |
+| Slash command | `/sendfile D:\docs\报告.pdf` (also `/sendfile "D:\my files\a.zip"`; no agent run needed) |
+
+**Approval is mandatory on every send**: `qq_send_file` is force-gated no matter what `approve.tools` says, and it
+ignores both the session-wide 「以后都同意」 and remembered decisions — sending a file is data leaving the machine, so
+each upload is confirmed on its own. The prompt says so explicitly:
+`[审批 #1] 发送文件到 QQ: D:\docs\a.pdf` + 「需单独确认」.
+
+How it is delivered (QQ rich media, chunked upload):
+
+| File | Delivered as |
+|---|---|
+| `.png` / `.jpg` / `.jpeg` | inline image |
+| `.mp4` | inline video |
+| `.silk` | voice bubble |
+| anything else (pdf, zip, mp3, epub, exe…) | downloadable file card |
+
+Notes:
+
+- The file is uploaded in chunks (`upload_prepare` → `PUT` → `upload_part_finish` → merge) — the only path that works
+  for local files, since URL upload needs a public URL and the one-shot binary upload caps at 5 MB.
+- Passive reply is used (`srv_send_msg: false` + `msg_type: 7` with `msg_id`/`msg_seq`), so it does not burn the active-message quota.
+- Limits on QQ's side: 200 MB hard cap and a **daily total file quota** (`40093002`); the bot turns both into readable replies.
+- The reply also tells you what was sent: `已发送「报告.pdf」（2.31 MB，文件卡片）`.
 
 ### Slash commands from QQ
 
@@ -307,7 +393,9 @@ Debug logs are written to `~/.pi/agent/pi-qqbot-<name>.log` (one file per bot, s
 ## Changelog
 
 See [CHANGELOG.md](./CHANGELOG.md) — every release with what changed and why. The progress-report
-pause/resume (`/progress off` / `on`) landed in **1.5.0**; multi-bot auto-claiming in **2.0.0**.
+pause/resume (`/progress off` / `on`) landed in **1.5.0**; multi-bot auto-claiming in **2.0.0**;
+receiving QQ images/files (saved to temp files and handed to pi as `图片路径 <path>`) in **2.1.0**;
+sending local files to QQ (`qq_send_file` / `/sendfile`, chunked rich-media upload) in **2.2.0**.
 
 ## License
 
