@@ -39,7 +39,7 @@ import { Approver } from "./approver";
 import { parsePickIndex, pickerExpired, routeSlash, runBridge, type PickerState } from "./slash";
 import { agoLabel, MessageQueue, previewText, type QueuedJob } from "./queue";
 import { ProgressTracker } from "./progress";
-import { buildRemoteGuidelines, buildRemoteNotice, REMOTE_NOTICE_TYPE, resolveRemoteConfig } from "./remote";
+import { buildRemoteGuidelines, buildRemoteNotice, REMOTE_NOTICE_SECTION, resolveRemoteConfig } from "./remote";
 import { redactSecrets } from "./redact";
 import { ReplyBuffer } from "./stream-buffer";
 import { splitText } from "./util/chunk";
@@ -157,18 +157,30 @@ export default function (
 ) {
   const state: State = options?.state ?? createInitialState();
 
-  // ---- 事件：来自 QQ 的 run 之前，给系统提示补「远程用户 / 可能锁屏」规则 ----
-  // 只对本进程正在替 QQ 跑的这一轮生效：本机 TUI 自己开的 run 不加。
+  // ---- 事件：真正开始一轮「来自 QQ 的」run 时，补远程上下文说明与规则 ----
+  // 不在扩展载入时注入，也不在本机 TUI 自己对话时注入：只有 startJob() 派发的
+  // QQ 消息真的开跑（state.busy + currentOpenid）才会走到这里。
   pi.on("before_agent_start", (event) => {
-    if (!state.cfg || !state.busy || !state.currentOpenid) return;
-    const remote = resolveRemoteConfig(state.cfg);
-    if (!remote.guidelines) return;
+    const cfg = state.cfg;
+    if (!cfg || !state.busy || !state.currentOpenid) return;
+    if ((event as any).messageType !== "user") return;
     const options = (event as any).systemPromptOptions;
-    if (!Array.isArray(options?.promptGuidelines)) return;
-    const guidelines = buildRemoteGuidelines();
-    // 同一次 run 可能重复触发（如压缩后重试），别叠加两遍
-    if (options.promptGuidelines.includes(guidelines[0])) return;
-    options.promptGuidelines.push(...guidelines);
+    if (!options || typeof options !== "object") return;
+    const remote = resolveRemoteConfig(cfg);
+
+    if (remote.guidelines && Array.isArray(options.promptGuidelines)) {
+      const guidelines = buildRemoteGuidelines();
+      // 同一次 run 可能重复触发（如压缩后重试），别叠加两遍
+      if (!options.promptGuidelines.includes(guidelines[0])) options.promptGuidelines.push(...guidelines);
+    }
+
+    if (remote.notice && !state.remoteNotified) {
+      state.remoteNotified = true;
+      // 放进系统提示的 section：排在用户消息之前，模型不会把它当成要回复的消息；
+      // 只在本轮生效，操作规则由 guidelines 继续带在后续每一轮。
+      options.sections = { ...(options.sections ?? {}), [REMOTE_NOTICE_SECTION]: buildRemoteNotice(remote) };
+      log("[remote] 首次向 pi 交付 QQ 消息，已注入远程上下文说明（系统提示 section）");
+    }
   });
 
   // ---- 事件：run 开始，记住 ctx（取消指令要调用 ctx.abort()）----
@@ -745,19 +757,7 @@ function startJob(pi: ExtensionAPI, state: State, job: QueuedJob) {
     "text=",
     job.text.slice(0, 60),
   );
-  // 每会话第一条真正交给 pi 的 QQ 内容前，先注入「以下对话来自远程用户」的说明。
-  // 空闲时 pi 会同步把这条 custom message 追加进会话，所以它排在用户消息之前、
-  // 同属一次请求；display:false 只给模型看，TUI 不渲染、QQ 也收不到。
-  const remote = resolveRemoteConfig(state.cfg);
-  if (remote.notice && !state.remoteNotified) {
-    state.remoteNotified = true;
-    pi.sendMessage?.({
-      customType: REMOTE_NOTICE_TYPE,
-      content: buildRemoteNotice(remote),
-      display: false,
-    });
-    log("[remote] 已注入远程上下文提醒（每会话一次，QQ 侧不可见）");
-  }
+  // 每会话第一条真正跑起来的 QQ 消息，由 before_agent_start 注入远程上下文说明。
   try {
     void Promise.resolve(
       pi.sendUserMessage(job.text, { expandPromptTemplates: true, deliverAs: "followUp" }),

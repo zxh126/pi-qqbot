@@ -7,12 +7,12 @@
 
 ### Added
 
-- **远程上下文提醒**：每个会话的第一条 QQ 消息交给 pi 之前，先用 `pi.sendMessage` 注入一条
-  `customType: "qq-remote-context"` 的 custom message（`display: false`）：说明对话来自远程 QQ 用户、
+- **远程上下文提醒**：`before_agent_start` 里先判断「这一轮是不是本扩展刚派发的 QQ 消息」，是才把一段说明写进
+  系统提示的 `qq-remote-context` section（排在用户消息之前，QQ 侧与 TUI 都看不到）：说明对话来自远程 QQ 用户、
   对方看不到本机屏幕与弹窗；默认**禁用桌面截屏 / 屏幕 OCR / UI 自动化 / 键鼠模拟 / 带界面的浏览器**
   （点名 `mcp__screenshot`、`mcp__winui`），需要图就离屏渲染生成 PNG 再用 `qq_send_file` 发回，
-  只有确认是否锁屏时才允许截一次桌面。QQ 侧不可见，TUI 也不渲染。
-- **系统提示规则**：`before_agent_start` 对每次**来自 QQ 的** run 追加三条短规则（远程用户 / 锁屏→离屏渲染 /
+  只有确认是否锁屏时才允许截一次桌面。**仅仅载入扩展、或本机 TUI 直接对话时都不注入**，必须等第一条 QQ 消息真的开跑。
+- **系统提示规则**：每次**来自 QQ 的** run 追加三条短规则（远程用户 / 锁屏→离屏渲染 /
   需要人工就直说），避免长会话被压缩摘要后丢失；同一轮重复触发不叠加，本机 TUI 自己的 run 不加。
 - **压缩后重注入**：`session_compact` 之后清掉「已提醒」标记，下一条消息重新注入。
 - **配置 `remote`**：`notice`（默认 `true`，每会话一次）、`guidelines`（默认 `true`）、`extra`（追加到提醒末尾，
@@ -22,8 +22,9 @@
 
 - 新增 `test/remote-notice.test.mjs`（默认值 / 文案要素 / `extra` 追加 / 系统规则长度）。
 - `test/config.test.mjs` 新增 `remote` 全局默认 + 账号逐键覆盖用例。
-- `test/accounts.test.mjs` 新增 3 个用例：首条消息注入且只一次、压缩后重注入、提醒不进 QQ 回执；
-  `remote.notice=false` 时关闭；`before_agent_start` 只对来自 QQ 的 run 生效且不重复叠加。
+- `test/accounts.test.mjs` 新增 3 个用例：**本机直接对话不注入**、第一条 QQ 消息的 run 才注入且每会话一次、
+  压缩后重注入；`remote.notice=false` 只关说明、`remote.extra` 追加；`remote.guidelines=false` 只关规则，
+  且同一轮重复触发不叠加。
 
 ## [2.2.1] - 2026-02-11
 

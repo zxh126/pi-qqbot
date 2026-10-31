@@ -13,6 +13,7 @@ const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
 
 test("缺字段/老配置 → 补齐默认值（notice、guidelines 开，extra 空）", () => {
+	assert.equal(mod.REMOTE_NOTICE_SECTION, "qq-remote-context", "系统提示 section 的 tag 保持稳定");
 	assert.deepEqual(mod.resolveRemoteConfig(undefined), { notice: true, guidelines: true, extra: "" });
 	assert.deepEqual(mod.resolveRemoteConfig({}), { notice: true, guidelines: true, extra: "" });
 	assert.deepEqual(mod.resolveRemoteConfig(null), { notice: true, guidelines: true, extra: "" });

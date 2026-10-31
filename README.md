@@ -13,7 +13,7 @@ Bridge the **[Pi](https://pi.dev) coding agent** into QQ private (C2C) chats: se
 | **Chat-driven agent** | QQ private messages are fed into the current pi session; the assistant's answer is sent back to QQ (long replies are split automatically). |
 | **Message queue** | While a task is running, further QQ messages are **queued** instead of rejected; each one starts automatically as soon as the current run settles. `/cancel` is the exception — it acts immediately and clears the queue. |
 | **Remote approval** | Before pi runs `bash` / `powershell` / `write` / `edit` — or any tool annotated `destructiveHint` — the bot asks in QQ first. |
-| **Remote-context notice** | Before the first message of a session reaches pi, the bot tells it the conversation comes from a remote QQ user and that the machine may be locked: desktop screenshots / screen OCR / UI automation / headed browsers are off by default, images must be rendered off-screen and sent with `qq_send_file`. Re-injected after context compaction. |
+| **Remote-context notice** | The first QQ message of a session is really handed to pi (loading the extension or chatting locally in the TUI adds nothing), then the bot tells it the conversation comes from a remote QQ user and that the machine may be locked: desktop screenshots / screen OCR / UI automation / headed browsers are off by default, images must be rendered off-screen and sent with `qq_send_file`. Re-injected after context compaction. |
 | **Session-scoped "always allow"** | Reply 「以后都同意」 and every approval request in the **current session** is auto-approved, including the one already waiting. |
 | **Single-instance lock** | Only one pi process hosts the QQ gateway; the others stand by and take over automatically when the host exits. |
 | **Cancel a running task** | Send `/cancel` (or 「取消」/「停止」) and the current run is aborted immediately — the QQ reply, the pending tool calls, the half-written answer and the pending queue are all cleaned up. |
@@ -200,9 +200,9 @@ Notes:
 
 ### Remote-context notice
 
-pi runs on the machine, you are in QQ — and that machine may be locked. So before the first message of a session is
-handed to pi, the bot injects a short note (a `custom` message with `display: false`: the model sees it, the TUI and QQ
-do not) that says:
+pi runs on the machine, you are in QQ — and that machine may be locked. So the first time a QQ message of a session is
+actually handed to pi, the bot adds a short note to the **system prompt** (a `qq-remote-context` section, so it sits
+before the user message and QQ never sees it) that says:
 
 - the user is remote: no screen, no dialogs, keep replies concise;
 - desktop screenshots, screen OCR, UI automation, keyboard/mouse simulation and headed browsers are off by default
@@ -211,9 +211,11 @@ do not) that says:
   with `qq_send_file` instead of trying to capture the desktop;
 - capturing the desktop once is allowed only to check whether the machine is locked; everything else stays off-screen.
 
-It is injected once per session (and again after context compaction). With `remote.guidelines` the same expectations are
-condensed into three bullets in the system prompt of every run that came from QQ, so they survive summarisation.
-Set `remote.notice: false` / `remote.guidelines: false` to turn either part off.
+Timing matters: the note is only added from `before_agent_start` for a run this extension dispatched, so merely loading
+the extension — or chatting with pi directly in the TUI on the host — sends nothing. It appears once per session (again
+after context compaction; `remote.extra` appends your own lines). With `remote.guidelines` the same expectations are
+condensed into three bullets that ride along in the system prompt of every run that came from QQ, so they survive
+summarisation. Set `remote.notice: false` / `remote.guidelines: false` to turn either part off.
 
 ### Slash commands from QQ
 

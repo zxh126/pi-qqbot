@@ -34,7 +34,6 @@ function createFakePi() {
   const events = new Map();
   const dispatched = [];
   const sendErrors = [];
-  const customMessages = [];
   let failNext = 0;
   let held = null;
   const pi = {
@@ -71,9 +70,6 @@ function createFakePi() {
       dispatched.push({ text, options });
       return Promise.resolve();
     },
-    sendMessage(message, options) {
-      customMessages.push({ message, options });
-    },
     failNextSendUserMessage(times = 1) {
       failNext = times;
     },
@@ -100,7 +96,7 @@ function createFakePi() {
       return undefined;
     },
   };
-  return { pi, dispatched, sendErrors, customMessages };
+  return { pi, dispatched, sendErrors };
 }
 
 function createFakeApi(sent) {

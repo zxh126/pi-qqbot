@@ -4,11 +4,12 @@ import type { QQBotConfig } from "./config";
  * 「以下对话来自远程用户」提醒。
  *
  * pi 在锁屏/无人值守的机器上替 QQ 侧的远程用户干活：对方看不见屏幕，也没法点弹窗。
- * 所以在每个会话的第一条消息交给 pi 之前，先注入一段说明，让它从一开始就按
+ * 所以在每个会话第一次真正把 QQ 消息交给 pi 跑起来时，把一段说明写进系统提示的
+ * `qq-remote-context` section（排在用户消息之前、QQ 侧不可见），让它从一开始就按
  * 「远程 + 可能锁屏」的前提工作（默认离屏渲染，而不是截桌面）。
  *
- * 提醒以 custom message 形式写进会话（display:false）：模型可见、TUI 不渲染、
- * QQ 侧收不到；它随对话一起留在上下文里，直到被压缩——压缩后 index.ts 会重新注入。
+ * 注入时机由 index.ts 的 before_agent_start 控制：只有本扩展派发的 QQ 消息真的开跑
+ * 才注入；仅载入扩展、或本机 TUI 直接对话都不会触发。上下文压缩后由 session_compact 复位。
  */
 
 export interface RemoteConfig {
@@ -26,8 +27,8 @@ export const DEFAULT_REMOTE: RemoteConfig = {
 	extra: "",
 };
 
-/** 提醒用的 customType（日志、排查会话文件时靠它认出来） */
-export const REMOTE_NOTICE_TYPE = "qq-remote-context";
+/** 说明放在系统提示的哪个 section 里（排查会话文件时靠这个 tag 认出来） */
+export const REMOTE_NOTICE_SECTION = "qq-remote-context";
 
 /** 配置里的 `remote` 可能缺字段（老配置、测试里手搓的 cfg），这里补齐默认值 */
 export function resolveRemoteConfig(cfg: Partial<Pick<QQBotConfig, "remote">> | null | undefined): RemoteConfig {
