@@ -126,7 +126,7 @@ Start pi, then message the bot in QQ; pi handles it and replies.
 | Command | Description |
 |---|---|
 | `/reset` | Clear the reply buffer, approval memory and session-wide auto-approve (**does not** switch sessions — send `/new` for that) |
-| `/status` | Show the bot this process serves (name + working directory), busy/idle state, queue length, auto-approve state, pending approval count and the progress-report mode |
+| `/status` | Show the bot this process serves (name + working directory), busy/idle state, origin of the last turn (QQ / local TUI), queue length, auto-approve state, pending approval count and the progress-report mode |
 | `/queue` | Show the queue (aliases: `/q`); `/queue clear` empties it, `/queue drop <id>` removes one entry |
 | `/progress` | **Show the current progress summary immediately** (aliases: `/p`, 「进度」, 「当前进度」, 「进展」; plain-text questions like 「到哪了」「怎么样了」 work while busy). While you paused reports yourself it only replies once — use `/progress on` to resume; while reports are merely quota-quiet, asking resumes them |
 | `/progress off` | **Pause automatic progress reports for the rest of the session** (aliases: `pause`, `stop`, `暂停`, 「暂停汇报」, 「关闭汇报」). Manual `/progress` still works, it just no longer resumes the timer |
@@ -216,6 +216,12 @@ the extension — or chatting with pi directly in the TUI on the host — sends 
 after context compaction; `remote.extra` appends your own lines). With `remote.guidelines` the same expectations are
 condensed into three bullets that ride along in the system prompt of every run that came from QQ, so they survive
 summarisation. Set `remote.notice: false` / `remote.guidelines: false` to turn either part off.
+
+If you take over the same session from the host — turn N from QQ, turn N+1 typed in the TUI — the next local run gets a
+one-time `qq-local-handoff` section instead: the remote/locked-screen premise is void (screenshots are fine, no
+`qq_send_file` needed). Detection uses the `input` event (`source: "interactive"`; the bot's own `sendUserMessage` is
+`"extension"`, so it never misfires), it only fires once per hand-off, and it is skipped while a QQ run is still
+streaming (no new run starts then). `/status` shows `来源: QQ（远程）` or `来源: 本机（TUI）`.
 
 ### Slash commands from QQ
 

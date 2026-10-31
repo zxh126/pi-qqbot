@@ -30,6 +30,9 @@ export const DEFAULT_REMOTE: RemoteConfig = {
 /** 说明放在系统提示的哪个 section 里（排查会话文件时靠这个 tag 认出来） */
 export const REMOTE_NOTICE_SECTION = "qq-remote-context";
 
+/** 「远程前提作废」更正用的 section tag */
+export const LOCAL_HANDOFF_SECTION = "qq-local-handoff";
+
 /** 配置里的 `remote` 可能缺字段（老配置、测试里手搓的 cfg），这里补齐默认值 */
 export function resolveRemoteConfig(cfg: Partial<Pick<QQBotConfig, "remote">> | null | undefined): RemoteConfig {
 	const raw = cfg?.remote ?? {};
@@ -58,6 +61,14 @@ export function buildRemoteNotice(remote: RemoteConfig): string {
 	];
 	if (remote.extra) lines.push("", remote.extra);
 	return lines.join("\n");
+}
+
+/** 本机接管后的更正：只在「上一轮来自 QQ」的第一次本机对话注入（只生效一轮） */
+export function buildLocalHandoffNotice(): string {
+	return [
+		"现在是本机用户在终端直接对话（同一会话内接管），之前「远程 QQ 用户」的前提作废：",
+		"可以正常截屏 / 看屏幕，回复详略按本机需求来，不需要用 qq_send_file 交付。",
+	].join("\n");
 }
 
 /** 系统提示里追加的规则（比首条提醒更短，每次 QQ run 都带上） */

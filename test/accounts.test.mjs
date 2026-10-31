@@ -371,6 +371,85 @@ test("remote.guidelines=false 只关规则；本机对话始终不注入", async
 	await stop(h, "quit");
 });
 
+test("同一会话内本机接管：下一轮更正一次「远程前提作废」，之后不再加", async () => {
+	writeConfig({ qqbots: [{ name: "rp5", appId: "810095", appSecret: "a" }] });
+	const h = createHarness();
+	await startSession(h);
+
+	// 第一轮来自 QQ
+	await h.send("你好");
+	const qqRun = { promptGuidelines: [], sections: {} };
+	await h.emit("before_agent_start", { messageType: "user", prompt: "你好", systemPromptOptions: qqRun });
+	assert.match(qqRun.sections["qq-remote-context"], /远程 QQ 私聊用户/);
+	assert.equal(h.state.lastRunOrigin, "qq");
+
+	h.sent.length = 0;
+	await h.send("/status");
+	assert.match(h.sent.at(-1).text, /来源: QQ（远程）/);
+
+	// QQ run 还在跑时插话：不算接管（没有新的 run）
+	await h.emit("input", { text: "中途插一句", source: "interactive" });
+	assert.equal(h.state.localHandoffPending, false);
+
+	await h.emit("agent_settled", {});
+
+	// 用户回到电脑前，TUI 直接打字：下一轮更正一次
+	await h.emit("input", { text: "本机继续", source: "interactive" });
+	assert.equal(h.state.localHandoffPending, true);
+
+	const local1 = { promptGuidelines: [], sections: {} };
+	await h.emit("before_agent_start", { messageType: "user", prompt: "本机继续", systemPromptOptions: local1 });
+	assert.match(local1.sections["qq-local-handoff"], /本机用户/);
+	assert.equal(local1.sections["qq-remote-context"], undefined, "远程前提不应再注入");
+	assert.deepEqual(local1.promptGuidelines, [], "本机轮不加远程规则");
+	assert.equal(h.state.localHandoffPending, false);
+	assert.equal(h.state.lastRunOrigin, "local");
+
+	// 连续本机对话：只更正一次
+	await h.emit("agent_settled", {});
+	await h.emit("input", { text: "再来一句", source: "interactive" });
+	const local2 = { promptGuidelines: [], sections: {} };
+	await h.emit("before_agent_start", { messageType: "user", prompt: "再来一句", systemPromptOptions: local2 });
+	assert.deepEqual(local2.sections, {}, "只更正一次");
+	assert.deepEqual(local2.promptGuidelines, []);
+
+	await h.emit("agent_settled", {});
+	await stop(h, "quit");
+});
+
+test("交接待定会被新的 QQ 轮覆盖；扩展来源的 input 不算本机接管", async () => {
+	writeConfig({ qqbots: [{ name: "rp6", appId: "810096", appSecret: "a" }] });
+	const h = createHarness();
+	await startSession(h);
+
+	await h.send("你好");
+	await h.emit("before_agent_start", {
+		messageType: "user",
+		prompt: "你好",
+		systemPromptOptions: { promptGuidelines: [], sections: {} },
+	});
+	await h.emit("agent_settled", {});
+	assert.equal(h.state.lastRunOrigin, "qq");
+
+	// 本机输入待定，但用户紧接着又发了 QQ 消息
+	await h.emit("input", { text: "本机草稿", source: "interactive" });
+	assert.equal(h.state.localHandoffPending, true);
+	await h.send("QQ 又来");
+	const qq2 = { promptGuidelines: [], sections: {} };
+	await h.emit("before_agent_start", { messageType: "user", prompt: "QQ 又来", systemPromptOptions: qq2 });
+	assert.equal(h.state.localHandoffPending, false, "新的 QQ 轮应作废本机更正");
+	assert.equal(qq2.sections["qq-local-handoff"], undefined);
+	assert.equal(qq2.sections["qq-remote-context"], undefined, "完整说明每会话一次");
+	assert.equal(qq2.promptGuidelines.length, 3);
+	await h.emit("agent_settled", {});
+
+	// 扩展自己派发的消息（source=extension）不算接管
+	await h.emit("input", { text: "/qq pick 1", source: "extension" });
+	assert.equal(h.state.localHandoffPending, false);
+
+	await stop(h, "quit");
+});
+
 // ---------------------------------------------------------------------------
 
 let failed = 0;

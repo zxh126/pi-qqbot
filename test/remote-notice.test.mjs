@@ -68,6 +68,16 @@ test("系统规则三条、都比首条提醒短（每轮都随系统提示发�
 	assert.match(guidelines[2], /人工/);
 });
 
+test("本机接管更正：section tag 稳定，明确「远程前提作废」与本机可截屏", () => {
+	assert.equal(mod.LOCAL_HANDOFF_SECTION, "qq-local-handoff");
+	const text = mod.buildLocalHandoffNotice();
+	assert.match(text, /本机用户/);
+	assert.match(text, /前提作废/);
+	assert.match(text, /截屏/);
+	assert.match(text, /qq_send_file/);
+	assert.ok(!text.includes("远程 QQ 私聊用户"), "更正不应重复远程说明");
+});
+
 // ---------------------------------------------------------------------------
 
 let failed = 0;

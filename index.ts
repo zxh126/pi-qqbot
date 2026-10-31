@@ -39,7 +39,14 @@ import { Approver } from "./approver";
 import { parsePickIndex, pickerExpired, routeSlash, runBridge, type PickerState } from "./slash";
 import { agoLabel, MessageQueue, previewText, type QueuedJob } from "./queue";
 import { ProgressTracker } from "./progress";
-import { buildRemoteGuidelines, buildRemoteNotice, REMOTE_NOTICE_SECTION, resolveRemoteConfig } from "./remote";
+import {
+  buildLocalHandoffNotice,
+  buildRemoteGuidelines,
+  buildRemoteNotice,
+  LOCAL_HANDOFF_SECTION,
+  REMOTE_NOTICE_SECTION,
+  resolveRemoteConfig,
+} from "./remote";
 import { redactSecrets } from "./redact";
 import { ReplyBuffer } from "./stream-buffer";
 import { splitText } from "./util/chunk";
@@ -98,6 +105,10 @@ interface State {
   progressHeldForApproval: boolean;
   /** 本会话是否已给 pi 注入过「远程用户」提醒（每会话一次，压缩后重新注入） */
   remoteNotified: boolean;
+  /** 上一轮 run 的来源：null = 还没跑过 */
+  lastRunOrigin: "qq" | "local" | null;
+  /** 本机在 TUI 接管了对话，等下一轮 run 开跑时更正「远程前提作废」 */
+  localHandoffPending: boolean;
   /** 最终答案发送失败时缓存，下一条消息时补发 */
   undelivered: { openid: string; text: string } | null;
   /** 附件下载 401/403 时重试用的凭据（接入后由 applyClaim 注入） */
@@ -137,6 +148,8 @@ export function createInitialState(): State {
     progressMuted: false,
     progressHeldForApproval: false,
     remoteNotified: false,
+    lastRunOrigin: null,
+    localHandoffPending: false,
     undelivered: null,
     getToken: null,
     attachmentFetch: null,
@@ -160,30 +173,57 @@ export default function (
 ) {
   const state: State = options?.state ?? createInitialState();
 
-  // ---- 事件：真正开始一轮「来自 QQ 的」run 时，补远程上下文说明与规则 ----
+  // ---- 事件：本机用户在 TUI 直接打字（source=interactive）→ 记一笔「可能接管」----
+  // 只记待定，真正注入要等下一轮 run 开跑（before_agent_start）。
+  // 本扩展自己的 sendUserMessage 是 source=extension，不会走到这里；QQ run 跑着时接管不处理。
+  pi.on("input", (event) => {
+    const ev = event as any;
+    if (ev?.source !== "interactive") return;
+    if (state.busy) return;
+    if (state.lastRunOrigin !== "qq") return;
+    if (state.localHandoffPending) return;
+    state.localHandoffPending = true;
+    log("[remote] 检测到本机 TUI 输入，下一轮按「本机用户」前提处理");
+  });
+
+  // ---- 事件：真正开始一轮 run 时，按「来自 QQ 还是本机」准备系统提示 ----
   // 不在扩展载入时注入，也不在本机 TUI 自己对话时注入：只有 startJob() 派发的
   // QQ 消息真的开跑（state.busy + currentOpenid）才会走到这里。
   pi.on("before_agent_start", (event) => {
     const cfg = state.cfg;
-    if (!cfg || !state.busy || !state.currentOpenid) return;
+    if (!cfg) return;
     if ((event as any).messageType !== "user") return;
     const options = (event as any).systemPromptOptions;
     if (!options || typeof options !== "object") return;
-    const remote = resolveRemoteConfig(cfg);
 
-    if (remote.guidelines && Array.isArray(options.promptGuidelines)) {
-      const guidelines = buildRemoteGuidelines();
-      // 同一次 run 可能重复触发（如压缩后重试），别叠加两遍
-      if (!options.promptGuidelines.includes(guidelines[0])) options.promptGuidelines.push(...guidelines);
+    // 本扩展派发的 QQ 消息
+    if (state.busy && state.currentOpenid) {
+      const remote = resolveRemoteConfig(cfg);
+      if (remote.guidelines && Array.isArray(options.promptGuidelines)) {
+        const guidelines = buildRemoteGuidelines();
+        // 同一次 run 可能重复触发（如压缩后重试），别叠加两遍
+        if (!options.promptGuidelines.includes(guidelines[0])) options.promptGuidelines.push(...guidelines);
+      }
+      if (remote.notice && !state.remoteNotified) {
+        state.remoteNotified = true;
+        // 放进系统提示的 section：排在用户消息之前，模型不会把它当成要回复的消息；
+        // 只在本轮生效，操作规则由 guidelines 继续带在后续每一轮。
+        options.sections = { ...(options.sections ?? {}), [REMOTE_NOTICE_SECTION]: buildRemoteNotice(remote) };
+        log("[remote] 首次向 pi 交付 QQ 消息，已注入远程上下文说明（系统提示 section）");
+      }
+      // 又轮到 QQ 了：刚才的本机接管待定作废
+      state.localHandoffPending = false;
+      state.lastRunOrigin = "qq";
+      return;
     }
 
-    if (remote.notice && !state.remoteNotified) {
-      state.remoteNotified = true;
-      // 放进系统提示的 section：排在用户消息之前，模型不会把它当成要回复的消息；
-      // 只在本轮生效，操作规则由 guidelines 继续带在后续每一轮。
-      options.sections = { ...(options.sections ?? {}), [REMOTE_NOTICE_SECTION]: buildRemoteNotice(remote) };
-      log("[remote] 首次向 pi 交付 QQ 消息，已注入远程上下文说明（系统提示 section）");
-    }
+    // 本机 TUI/CLI 直接开跑：上一轮是 QQ 的话，更正一次「远程前提作废」
+    const handoff = state.localHandoffPending;
+    state.localHandoffPending = false;
+    state.lastRunOrigin = "local";
+    if (!handoff) return;
+    options.sections = { ...(options.sections ?? {}), [LOCAL_HANDOFF_SECTION]: buildLocalHandoffNotice() };
+    log("[remote] 本机接管本轮对话，已注入「远程前提作废」更正");
   });
 
   // ---- 事件：run 开始，记住 ctx（取消指令要调用 ctx.abort()）----
@@ -353,6 +393,9 @@ export default function (
     state.approver.reset();
     // 远程上下文提醒同样只在本会话提醒一次
     state.remoteNotified = false;
+    // 「QQ ↔ 本机」的来源切换状态也随会话重置
+    state.lastRunOrigin = null;
+    state.localHandoffPending = false;
     // 手动暂停的自动汇报同样只在本会话有效
     state.progressMuted = false;
     state.progressPaused = false;
@@ -1130,7 +1173,7 @@ export async function handleMessage(
         [
           "pi-qqbot 指令:",
           "/progress — 查看进度；/progress off 暂停自动汇报、/progress on 恢复（本会话有效）",
-          "/status — 查看状态（当前 qqbot / 忙闲 / 队列 / 自动同意 / 待审批 / 自动汇报）",
+          "/status — 查看状态（当前 qqbot / 忙闲 / 来源 / 队列 / 自动同意 / 待审批 / 自动汇报）",
           "/queue — 查看队列；/queue clear 清空；/queue drop <编号> 删一条",
           "/reset — 清空回复缓冲、审批记忆与自动同意（不换会话；换会话发 /new）",
           "/cancel（或「取消」「停止」「停」）— 中断正在运行的任务并清空队列",
@@ -1149,6 +1192,7 @@ export async function handleMessage(
       const lines = [
         `bot: ${state.account ? `${state.account.name} (…${state.account.appId.slice(-4)})` : "未接入"} · cwd: ${process.cwd()}`,
         `状态: ${state.busy ? "处理中（发送 /cancel 可中断）" : state.queue.size > 0 ? "空闲，但有排队任务待派发" : "空闲"}`,
+        `来源: ${describeRunOrigin(state)}`,
         `队列: ${state.queue.size} 条待执行${state.queue.size > 0 ? "（发 /queue 查看）" : ""}`,
         `自动同意: ${state.approver.autoAllowed ? "已开启（本会话有效）" : "未开启"}`,
         `待审批: ${state.approver.pendingCount}`,
@@ -1335,6 +1379,13 @@ async function pushProgress(state: State, reason: "tick" | "ask"): Promise<boole
     log("[progress] 推送失败（多半是配额），暂停自动进度推送，直到用户询问");
   }
   return ok;
+}
+
+/** /status 用：最近一轮对话是谁发起的 */
+function describeRunOrigin(state: State): string {
+  if (state.lastRunOrigin === "qq") return "QQ（远程）";
+  if (state.lastRunOrigin === "local") return "本机（TUI）";
+  return "尚未开始";
 }
 
 /** 自动汇报当前状态的人话描述（/status 用） */

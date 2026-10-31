@@ -17,6 +17,10 @@
 - **压缩后重注入**：`session_compact` 之后清掉「已提醒」标记，下一条消息重新注入。
 - **配置 `remote`**：`notice`（默认 `true`，每会话一次）、`guidelines`（默认 `true`）、`extra`（追加到提醒末尾，
   默认空）；顶层默认值 + 每个 bot 逐键覆盖。
+- **本机接管更正**：同一个会话里「上一轮来自 QQ、下一轮本机 TUI 直接打字」时，本机那一轮注入一次
+  `qq-local-handoff` section（「远程 QQ 用户」前提作废：可正常截屏、不需要 `qq_send_file`），连续本机对话不重复；
+  用 `input` 事件的 `source=interactive` 识别（本扩展的 `sendUserMessage` 是 `extension`，不会误判）；
+  QQ run 跑到一半时插话不算接管（没有新的 run）。`/status` 新增「来源: QQ（远程）/ 本机（TUI）」。
 
 ### Fixed
 
@@ -32,6 +36,9 @@
   压缩后重注入；`remote.notice=false` 只关说明、`remote.extra` 追加；`remote.guidelines=false` 只关规则，
   且同一轮重复触发不叠加。
 - `test/progress.test.mjs` 新增用例：等审批期间不推送、`/status` 显示暂缓、手动问进度仍回一次、审批处理完自动恢复。
+- `test/accounts.test.mjs` 再加 2 个用例：本机接管只更正一次（`/status` 显示来源）；交接待定会被新的 QQ 轮覆盖，
+  `source=extension` 的 input 不算接管。
+- `test/remote-notice.test.mjs` 加 `qq-local-handoff` 的 tag 与文案断言。
 
 ## [2.2.1] - 2026-02-11
 
