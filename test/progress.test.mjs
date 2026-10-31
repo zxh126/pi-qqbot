@@ -471,6 +471,41 @@ test("新口令不误伤：别说笑了 / 停下来想想 / 汇报一下这份�
 	}
 });
 
+test("等审批期间暂缓自动进度推送；审批处理完自动恢复", async () => {
+	const h = createHarness();
+	await startRun(h);
+	await h.emit("tool_execution_start", { toolCallId: "c1", toolName: "bash", args: { command: "rm -rf /tmp/x" } });
+
+	// 模拟一个待审批请求（真实 Approver）
+	const { seq, done } = h.state.approver.register("bash: rm -rf /tmp/x");
+	assert.equal(h.state.approver.pendingCount, 1);
+
+	h.sent.length = 0;
+	await wait(220);
+	assert.equal(h.sent.length, 0, "等审批期间不应推自动进度");
+	assert.equal(h.state.progressHeldForApproval, true);
+
+	// /status 说明「等审批期间暂缓」
+	h.sent.length = 0;
+	await h.send("/status");
+	assert.match(h.sent.at(-1).text, /等审批期间暂缓/);
+
+	// 手动问进度仍回（用户主动要看），且只回一条
+	h.sent.length = 0;
+	await h.send("/progress");
+	assert.match(h.sent.at(-1).text, /\[进度/);
+	assert.equal(h.sent.filter((m) => m.text.includes("[进度")).length, 1, "手动问只回一次");
+
+	// 处理掉审批 → 下一拍自动恢复
+	h.sent.length = 0;
+	h.state.approver.confirm(seq, "allow");
+	await done;
+	await wait(220);
+	assert.ok(h.sent.length >= 2, `审批处理完应恢复推送，实际 ${h.sent.length}`);
+	assert.equal(h.state.progressHeldForApproval, false);
+	await h.emit("agent_settled");
+});
+
 // ---------------------------------------------------------------------------
 
 let failed = 0;

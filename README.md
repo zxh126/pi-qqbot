@@ -334,7 +334,10 @@ While a run is in progress, a summary is pushed to QQ every `progress.intervalMs
 - **Manual pause / resume**: `/progress off` (or 「暂停汇报」) silences the reports for the rest of the
   session — it survives `agent_settled` and the next run, and asking for `/progress` no longer turns it
   back on. `/progress on` (or 「恢复汇报」) resumes. A new session (`/new`, restart) starts enabled again.
-  `/status` shows which of the four modes you are in (on / paused-by-you / quota-quiet / disabled).
+  `/status` shows which of the five modes you are in (on / paused-by-you / quota-quiet / held-during-approval / disabled).
+- **Approvals stay visible**: while a tool approval is waiting for your reply, automatic reports are held back — otherwise
+  a 15 s progress line would keep pushing the prompt off your screen. They resume on the next interval after you answer
+  (or the approval times out). Asking for `/progress` yourself still works.
 - **The final answer is protected**: if it cannot be delivered (quota), it is cached and re-sent with a
   `（上一条回复发送失败，补发如下）` prefix as soon as you send the next message.
 - Timer is cleared on `agent_settled` / `/cancel` / session shutdown.

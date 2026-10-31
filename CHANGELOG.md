@@ -18,6 +18,12 @@
 - **配置 `remote`**：`notice`（默认 `true`，每会话一次）、`guidelines`（默认 `true`）、`extra`（追加到提醒末尾，
   默认空）；顶层默认值 + 每个 bot 逐键覆盖。
 
+### Fixed
+
+- **等审批期间不再推自动进度**：有工具审批在等用户回复时，自动进度推送暂缓（否则每 15s 一条进度会把审批提示
+  顶出屏幕），审批处理完（或超时）后下一拍自动恢复；主动问 `/progress` 不受影响；`/status` 会显示
+  「等审批期间暂缓」。本会话内手动暂停（`/progress off`）与配额静默的语义不变。
+
 ### Tests
 
 - 新增 `test/remote-notice.test.mjs`（默认值 / 文案要素 / `extra` 追加 / 系统规则长度）。
@@ -25,6 +31,7 @@
 - `test/accounts.test.mjs` 新增 3 个用例：**本机直接对话不注入**、第一条 QQ 消息的 run 才注入且每会话一次、
   压缩后重注入；`remote.notice=false` 只关说明、`remote.extra` 追加；`remote.guidelines=false` 只关规则，
   且同一轮重复触发不叠加。
+- `test/progress.test.mjs` 新增用例：等审批期间不推送、`/status` 显示暂缓、手动问进度仍回一次、审批处理完自动恢复。
 
 ## [2.2.1] - 2026-02-11
 

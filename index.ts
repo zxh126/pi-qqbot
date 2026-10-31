@@ -94,6 +94,8 @@ interface State {
   progressPaused: boolean;
   /** 用户手动暂停自动推送（本会话有效：跨 run 保留，/progress on 恢复） */
   progressMuted: boolean;
+  /** 等审批期间暂缓自动进度推送（避免把审批消息顶走）；审批处理完自动恢复 */
+  progressHeldForApproval: boolean;
   /** 本会话是否已给 pi 注入过「远程用户」提醒（每会话一次，压缩后重新注入） */
   remoteNotified: boolean;
   /** 最终答案发送失败时缓存，下一条消息时补发 */
@@ -133,6 +135,7 @@ export function createInitialState(): State {
     progressTimer: null,
     progressPaused: false,
     progressMuted: false,
+    progressHeldForApproval: false,
     remoteNotified: false,
     undelivered: null,
     getToken: null,
@@ -191,6 +194,7 @@ export default function (
     clearCancelTimer(state);
     state.progress.start();
     state.progressPaused = false;
+    state.progressHeldForApproval = false;
     startProgressTimer(pi, state);
   });
 
@@ -1307,9 +1311,22 @@ function stopProgressTimer(state: State) {
 /** 推一条进度摘要；失败就暂停自动推送（用户问一次即恢复）；手动暂停（/progress off）管到底 */
 async function pushProgress(state: State, reason: "tick" | "ask"): Promise<boolean> {
   if (reason === "tick" && (state.progressPaused || state.progressMuted)) return false;
+  // 有审批在等用户回复：暂停自动推送，否则每 15s 一条进度会把审批提示顶出屏幕
+  // （手动问进度不受影响：用户自己要看的）
+  if (reason === "tick" && state.approver.pendingCount > 0) {
+    if (!state.progressHeldForApproval) {
+      state.progressHeldForApproval = true;
+      log("[progress] 有", state.approver.pendingCount, "个待审批，暂缓自动进度推送");
+    }
+    return false;
+  }
   const api = state.api;
   const openid = state.currentOpenid ?? state.lastOpenid;
   if (!api || !openid || !state.busy || !state.progress.running) return false;
+  if (state.progressHeldForApproval) {
+    state.progressHeldForApproval = false;
+    log("[progress] 审批已处理，恢复自动进度推送");
+  }
   const text = state.progress.summary();
   if (!text) return false;
   const ok = await replyTo(api, state, openid, text);
@@ -1327,7 +1344,8 @@ function describeProgressMode(state: State): string {
   if (cfg?.enabled === false) return "未启用（配置 progress.enabled=false）";
   if (state.progressPaused) return "推送失败已静默，发 /progress 恢复";
   const ms = Number.isFinite(cfg?.intervalMs) && (cfg?.intervalMs ?? 0) >= 50 ? cfg!.intervalMs : 15000;
-  return `开启（每 ${Math.round(ms / 1000)}s）`;
+  const base = `开启（每 ${Math.round(ms / 1000)}s）`;
+  return state.approver.pendingCount > 0 ? `${base}，等审批期间暂缓` : base;
 }
 
 /** /progress 的子命令：暂停 / 恢复自动汇报 */
