@@ -42,9 +42,11 @@ test("提醒文案包含关键约定：远程用户、锁屏、点名禁用截�
 		"离屏渲染",
 		"qq_send_file",
 		"不必回复本条",
+		"简明扼要",
 	]) {
 		assert.ok(text.includes(keyword), `文案缺少「${keyword}」`);
 	}
+	assert.ok(!text.includes("1900"), "不再写具体分片字节数，改成「简明扼要」");
 	assert.ok(text.includes("只有确实需要判断是否锁屏时"), "应保留「需要时可截一次桌面确认」的例外");
 });
 
