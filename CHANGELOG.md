@@ -9,7 +9,7 @@
 
 - **远程上下文提醒**：每个会话的第一条 QQ 消息交给 pi 之前，先用 `pi.sendMessage` 注入一条
   `customType: "qq-remote-context"` 的 custom message（`display: false`）：说明对话来自远程 QQ 用户、
-  对方看不到本机屏幕与弹窗、回复是纯文本；默认**禁用桌面截屏 / 屏幕 OCR / UI 自动化 / 键鼠模拟 / 带界面的浏览器**
+  对方看不到本机屏幕与弹窗；默认**禁用桌面截屏 / 屏幕 OCR / UI 自动化 / 键鼠模拟 / 带界面的浏览器**
   （点名 `mcp__screenshot`、`mcp__winui`），需要图就离屏渲染生成 PNG 再用 `qq_send_file` 发回，
   只有确认是否锁屏时才允许截一次桌面。QQ 侧不可见，TUI 也不渲染。
 - **系统提示规则**：`before_agent_start` 对每次**来自 QQ 的** run 追加三条短规则（远程用户 / 锁屏→离屏渲染 /

@@ -46,7 +46,7 @@ export function buildRemoteNotice(remote: RemoteConfig): string {
 		"",
 		"接下来的对话来自「远程 QQ 私聊用户」，不是本机终端用户。前提：",
 		"",
-		"1. 对方看不到本机屏幕、也收不到弹窗；回复应简明扼要，以纯文本发到 QQ。",
+		"1. 对方看不到本机屏幕、也收不到弹窗；回复应简明扼要。",
 		"2. 本机可能锁屏或无人值守。默认不要用桌面截屏、屏幕 OCR、UI 自动化、键鼠模拟、带界面的浏览器" +
 			"（例如 mcp__screenshot、mcp__winui 这类工具）：锁屏下它们只会拍到锁屏画面或直接失败。",
 		"3. 需要图/界面效果时，按项目类型自行选择离屏渲染方案（headless 浏览器渲 HTML、SVG、matplotlib/Pillow 等），" +
@@ -62,7 +62,7 @@ export function buildRemoteNotice(remote: RemoteConfig): string {
 /** 系统提示里追加的规则（比首条提醒更短，每次 QQ run 都带上） */
 export function buildRemoteGuidelines(): string[] {
 	return [
-		"对话来自远程 QQ 用户：对方看不到本机屏幕，回复应简明扼要，用纯文本。",
+		"对话来自远程 QQ 用户：对方看不到本机屏幕，回复应简明扼要。",
 		"本机可能锁屏：默认禁用桌面截屏/屏幕 OCR/UI 自动化/键鼠模拟/带界面浏览器；要图就离屏渲染，再用 qq_send_file 发送。",
 		"需要本机人工操作时直接说明，不要等待或反复重试。",
 	];

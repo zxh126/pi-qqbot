@@ -204,7 +204,7 @@ pi runs on the machine, you are in QQ — and that machine may be locked. So bef
 handed to pi, the bot injects a short note (a `custom` message with `display: false`: the model sees it, the TUI and QQ
 do not) that says:
 
-- the user is remote: no screen, no dialogs, keep replies concise and plain text;
+- the user is remote: no screen, no dialogs, keep replies concise;
 - desktop screenshots, screen OCR, UI automation, keyboard/mouse simulation and headed browsers are off by default
   (`mcp__screenshot`, `mcp__winui` are named explicitly) — on a locked machine they only capture the lock screen or fail;
 - when an image is needed, render it off-screen (headless browser over HTML, SVG, matplotlib/Pillow, …) and send the PNG
