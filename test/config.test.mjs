@@ -113,6 +113,22 @@ test("v2 逐键覆盖：账号写了 queue.ack 不会弄丢全局 queue.max", ()
 	assert.equal(b.progress.intervalMs, 12000);
 });
 
+test("remote：全局默认 + 账号逐键覆盖", () => {
+	clearEnv();
+	write({
+		remote: { notice: false, extra: "全局补充" },
+		qqbots: [
+			{ name: "a", appId: "1", appSecret: "x", remote: { guidelines: false } },
+			{ name: "b", appId: "2", appSecret: "y" },
+		],
+	});
+	const { accounts } = mod.loadAccounts();
+	const a = accounts[0].config.remote;
+	const b = accounts[1].config.remote;
+	assert.deepEqual(a, { notice: false, guidelines: false, extra: "全局补充" });
+	assert.deepEqual(b, { notice: false, guidelines: true, extra: "全局补充" });
+});
+
 test("v2 凭据缺失/重复 appId/重名 → 跳过该条并报错，其余仍可用", () => {
 	clearEnv();
 	write({

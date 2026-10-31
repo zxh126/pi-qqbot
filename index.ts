@@ -39,6 +39,7 @@ import { Approver } from "./approver";
 import { parsePickIndex, pickerExpired, routeSlash, runBridge, type PickerState } from "./slash";
 import { agoLabel, MessageQueue, previewText, type QueuedJob } from "./queue";
 import { ProgressTracker } from "./progress";
+import { buildRemoteGuidelines, buildRemoteNotice, REMOTE_NOTICE_TYPE, resolveRemoteConfig } from "./remote";
 import { redactSecrets } from "./redact";
 import { ReplyBuffer } from "./stream-buffer";
 import { splitText } from "./util/chunk";
@@ -93,6 +94,8 @@ interface State {
   progressPaused: boolean;
   /** 用户手动暂停自动推送（本会话有效：跨 run 保留，/progress on 恢复） */
   progressMuted: boolean;
+  /** 本会话是否已给 pi 注入过「远程用户」提醒（每会话一次，压缩后重新注入） */
+  remoteNotified: boolean;
   /** 最终答案发送失败时缓存，下一条消息时补发 */
   undelivered: { openid: string; text: string } | null;
   /** 附件下载 401/403 时重试用的凭据（接入后由 applyClaim 注入） */
@@ -130,6 +133,7 @@ export function createInitialState(): State {
     progressTimer: null,
     progressPaused: false,
     progressMuted: false,
+    remoteNotified: false,
     undelivered: null,
     getToken: null,
     attachmentFetch: null,
@@ -152,6 +156,20 @@ export default function (
   },
 ) {
   const state: State = options?.state ?? createInitialState();
+
+  // ---- 事件：来自 QQ 的 run 之前，给系统提示补「远程用户 / 可能锁屏」规则 ----
+  // 只对本进程正在替 QQ 跑的这一轮生效：本机 TUI 自己开的 run 不加。
+  pi.on("before_agent_start", (event) => {
+    if (!state.cfg || !state.busy || !state.currentOpenid) return;
+    const remote = resolveRemoteConfig(state.cfg);
+    if (!remote.guidelines) return;
+    const options = (event as any).systemPromptOptions;
+    if (!Array.isArray(options?.promptGuidelines)) return;
+    const guidelines = buildRemoteGuidelines();
+    // 同一次 run 可能重复触发（如压缩后重试），别叠加两遍
+    if (options.promptGuidelines.includes(guidelines[0])) return;
+    options.promptGuidelines.push(...guidelines);
+  });
 
   // ---- 事件：run 开始，记住 ctx（取消指令要调用 ctx.abort()）----
   pi.on("agent_start", (_event, ctx) => {
@@ -317,6 +335,8 @@ export default function (
 
     // 新会话：清空 remember 记忆与自动同意开关（自动同意只在当前会话有效）
     state.approver.reset();
+    // 远程上下文提醒同样只在本会话提醒一次
+    state.remoteNotified = false;
     // 手动暂停的自动汇报同样只在本会话有效
     state.progressMuted = false;
     state.progressPaused = false;
@@ -488,6 +508,12 @@ export default function (
 
     if (await tryClaimOnce()) return;
     enterStandby();
+  });
+
+  // ---- 事件：上下文压缩可能把「远程用户」提醒压掉：下一条消息重新注入 ----
+  pi.on("session_compact", (event) => {
+    state.remoteNotified = false;
+    log("[remote] 上下文已压缩（reason=", String((event as any)?.reason ?? "?"), "），下一条消息重新注入提醒");
   });
 
   // ---- 事件：session_shutdown 清理 ----
@@ -719,6 +745,19 @@ function startJob(pi: ExtensionAPI, state: State, job: QueuedJob) {
     "text=",
     job.text.slice(0, 60),
   );
+  // 每会话第一条真正交给 pi 的 QQ 内容前，先注入「以下对话来自远程用户」的说明。
+  // 空闲时 pi 会同步把这条 custom message 追加进会话，所以它排在用户消息之前、
+  // 同属一次请求；display:false 只给模型看，TUI 不渲染、QQ 也收不到。
+  const remote = resolveRemoteConfig(state.cfg);
+  if (remote.notice && !state.remoteNotified) {
+    state.remoteNotified = true;
+    pi.sendMessage?.({
+      customType: REMOTE_NOTICE_TYPE,
+      content: buildRemoteNotice(remote),
+      display: false,
+    });
+    log("[remote] 已注入远程上下文提醒（每会话一次，QQ 侧不可见）");
+  }
   try {
     void Promise.resolve(
       pi.sendUserMessage(job.text, { expandPromptTemplates: true, deliverAs: "followUp" }),

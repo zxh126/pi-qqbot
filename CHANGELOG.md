@@ -3,6 +3,28 @@
 本文件记录 pi-qqbot 的版本变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **远程上下文提醒**：每个会话的第一条 QQ 消息交给 pi 之前，先用 `pi.sendMessage` 注入一条
+  `customType: "qq-remote-context"` 的 custom message（`display: false`）：说明对话来自远程 QQ 用户、
+  对方看不到本机屏幕与弹窗、回复是纯文本；默认**禁用桌面截屏 / 屏幕 OCR / UI 自动化 / 键鼠模拟 / 带界面的浏览器**
+  （点名 `mcp__screenshot`、`mcp__winui`），需要图就离屏渲染生成 PNG 再用 `qq_send_file` 发回，
+  只有确认是否锁屏时才允许截一次桌面。QQ 侧不可见，TUI 也不渲染。
+- **系统提示规则**：`before_agent_start` 对每次**来自 QQ 的** run 追加三条短规则（远程用户 / 锁屏→离屏渲染 /
+  需要人工就直说），避免长会话被压缩摘要后丢失；同一轮重复触发不叠加，本机 TUI 自己的 run 不加。
+- **压缩后重注入**：`session_compact` 之后清掉「已提醒」标记，下一条消息重新注入。
+- **配置 `remote`**：`notice`（默认 `true`，每会话一次）、`guidelines`（默认 `true`）、`extra`（追加到提醒末尾，
+  默认空）；顶层默认值 + 每个 bot 逐键覆盖。
+
+### Tests
+
+- 新增 `test/remote-notice.test.mjs`（默认值 / 文案要素 / `extra` 追加 / 系统规则长度）。
+- `test/config.test.mjs` 新增 `remote` 全局默认 + 账号逐键覆盖用例。
+- `test/accounts.test.mjs` 新增 3 个用例：首条消息注入且只一次、压缩后重注入、提醒不进 QQ 回执；
+  `remote.notice=false` 时关闭；`before_agent_start` 只对来自 QQ 的 run 生效且不重复叠加。
+
 ## [2.2.1] - 2026-02-11
 
 ### Fixed

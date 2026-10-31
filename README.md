@@ -13,6 +13,7 @@ Bridge the **[Pi](https://pi.dev) coding agent** into QQ private (C2C) chats: se
 | **Chat-driven agent** | QQ private messages are fed into the current pi session; the assistant's answer is sent back to QQ (long replies are split automatically). |
 | **Message queue** | While a task is running, further QQ messages are **queued** instead of rejected; each one starts automatically as soon as the current run settles. `/cancel` is the exception — it acts immediately and clears the queue. |
 | **Remote approval** | Before pi runs `bash` / `powershell` / `write` / `edit` — or any tool annotated `destructiveHint` — the bot asks in QQ first. |
+| **Remote-context notice** | Before the first message of a session reaches pi, the bot tells it the conversation comes from a remote QQ user and that the machine may be locked: desktop screenshots / screen OCR / UI automation / headed browsers are off by default, images must be rendered off-screen and sent with `qq_send_file`. Re-injected after context compaction. |
 | **Session-scoped "always allow"** | Reply 「以后都同意」 and every approval request in the **current session** is auto-approved, including the one already waiting. |
 | **Single-instance lock** | Only one pi process hosts the QQ gateway; the others stand by and take over automatically when the host exits. |
 | **Cancel a running task** | Send `/cancel` (or 「取消」/「停止」) and the current run is aborted immediately — the QQ reply, the pending tool calls, the half-written answer and the pending queue are all cleaned up. |
@@ -64,6 +65,11 @@ Then create `~/.pi/agent/pi-qqbot.json`:
   "files": {
     "enabled": true,
     "maxBytes": 31457280
+  },
+  "remote": {
+    "notice": true,
+    "guidelines": true,
+    "extra": ""
   }
 }
 ```
@@ -90,6 +96,9 @@ Then create `~/.pi/agent/pi-qqbot.json`:
 | `attachments.maxFiles` | `200` | Keep at most this many files in the directory (oldest are deleted) |
 | `files.enabled` | `true` | Allow sending local files to QQ (both the tool and `/sendfile`); `false` refuses |
 | `files.maxBytes` | `31457280` | Per-file limit for sending (30 MB; QQ hard limit is 200 MB) |
+| `remote.notice` | `true` | Inject a one-time "this is a remote QQ user" note before the first message handed to pi in a session (QQ-side invisible; re-injected after compaction) |
+| `remote.guidelines` | `true` | Also append three short rules to the system prompt of every run started from QQ (remote user, locked screen → off-screen rendering, ask instead of waiting) |
+| `remote.extra` | `""` | Extra text appended to the end of the built-in notice |
 
 Credentials can also come from the `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` environment variables (single-bot setup only).
 
@@ -188,6 +197,23 @@ Notes:
 - Passive reply is used (`srv_send_msg: false` + `msg_type: 7` with `msg_id`/`msg_seq`), so it does not burn the active-message quota.
 - Limits on QQ's side: 200 MB hard cap and a **daily total file quota** (`40093002`); the bot turns both into readable replies.
 - The reply also tells you what was sent: `已发送「报告.pdf」（2.31 MB，文件卡片）`.
+
+### Remote-context notice
+
+pi runs on the machine, you are in QQ — and that machine may be locked. So before the first message of a session is
+handed to pi, the bot injects a short note (a `custom` message with `display: false`: the model sees it, the TUI and QQ
+do not) that says:
+
+- the user is remote: no screen, no dialogs, plain-text replies only (long answers are split into ~1900-byte chunks);
+- desktop screenshots, screen OCR, UI automation, keyboard/mouse simulation and headed browsers are off by default
+  (`mcp__screenshot`, `mcp__winui` are named explicitly) — on a locked machine they only capture the lock screen or fail;
+- when an image is needed, render it off-screen (headless browser over HTML, SVG, matplotlib/Pillow, …) and send the PNG
+  with `qq_send_file` instead of trying to capture the desktop;
+- capturing the desktop once is allowed only to check whether the machine is locked; everything else stays off-screen.
+
+It is injected once per session (and again after context compaction). With `remote.guidelines` the same expectations are
+condensed into three bullets in the system prompt of every run that came from QQ, so they survive summarisation.
+Set `remote.notice: false` / `remote.guidelines: false` to turn either part off.
 
 ### Slash commands from QQ
 

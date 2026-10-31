@@ -35,6 +35,7 @@ const test = (name, fn) => tests.push({ name, fn });
 function createHarness(verify) {
 	const handlers = new Map();
 	const sent = [];
+	const notices = [];
 	const api = { sendC2C: async (openid, text) => void sent.push({ openid, text }) };
 	const pi = {
 		registerCommand() {},
@@ -43,6 +44,9 @@ function createHarness(verify) {
 		getAllTools: () => [],
 		getCommands: () => [],
 		sendUserMessage() {},
+		sendMessage(message, options) {
+			notices.push({ message, options });
+		},
 		on(name, handler) {
 			if (!handlers.has(name)) handlers.set(name, []);
 			handlers.get(name).push(handler);
@@ -72,7 +76,7 @@ function createHarness(verify) {
 	const send = (content, openid = "u1") =>
 		mod.handleMessage(pi, state, api, state.cfg, { openid, content, msgId: `m-${Math.random()}` });
 
-	return { state, sent, emit, send, pi, api };
+	return { state, sent, notices, emit, send, pi, api };
 }
 
 const startSession = (h, reason = "startup") => h.emit("session_start", { reason });
@@ -275,6 +279,86 @@ test("所有 bot 凭据都无效 → 不接入、也不空转重扫", async () =
 	await startSession(h);
 	assert.equal(h.state.account, null);
 	assert.equal(h.state.stopRetry, null, "全废了就不该留重扫定时器空转");
+	await stop(h, "quit");
+});
+
+test("首条 QQ 消息前注入远程提醒：每会话一次、压缩后重来、不进回执", async () => {
+	writeConfig({ qqbots: [{ name: "rp", appId: "810091", appSecret: "a" }] });
+	const h = createHarness();
+	await startSession(h);
+	h.state.claimNote = null;
+	h.sent.length = 0;
+
+	// 本地指令不算「转发给 pi」：不注入
+	await h.send("/status");
+	assert.equal(h.notices.length, 0, "/status 不该注入提醒");
+
+	await h.send("你好");
+	assert.equal(h.notices.length, 1);
+	const notice = h.notices[0].message;
+	assert.equal(notice.customType, "qq-remote-context");
+	assert.equal(notice.display, false, "只给模型看，TUI 不渲染");
+	assert.match(notice.content, /远程 QQ 私聊用户/);
+	assert.match(notice.content, /mcp__screenshot/);
+	assert.match(notice.content, /qq_send_file/);
+	assert.ok(
+		!h.sent.some((m) => String(m.text).includes("远程 QQ 私聊用户")),
+		"提醒不能发到 QQ",
+	);
+
+	await h.emit("agent_settled", {});
+	await h.send("再问一句");
+	assert.equal(h.notices.length, 1, "同一会话只提醒一次");
+
+	// 上下文压缩可能把提醒压掉：下一条重新注入
+	await h.emit("agent_settled", {});
+	await h.emit("session_compact", { reason: "threshold" });
+	await h.send("压缩之后");
+	assert.equal(h.notices.length, 2, "压缩后应重新注入");
+
+	await h.emit("agent_settled", {});
+	await stop(h, "quit");
+});
+
+test("remote.notice=false 不注入；remote.extra 追加在文案末尾", async () => {
+	writeConfig({ qqbots: [{ name: "rp2", appId: "810092", appSecret: "a" }], remote: { notice: false } });
+	const off = createHarness();
+	await startSession(off);
+	await off.send("你好");
+	assert.equal(off.notices.length, 0, "notice=false 时不该注入");
+	await off.emit("agent_settled", {});
+	await stop(off, "quit");
+
+	writeConfig({ qqbots: [{ name: "rp3", appId: "810093", appSecret: "a" }], remote: { extra: "别的都听用户的。" } });
+	const h = createHarness();
+	await startSession(h);
+	await h.send("你好");
+	assert.equal(h.notices.length, 1);
+	assert.match(h.notices[0].message.content, /别的都听用户的。$/);
+	await h.emit("agent_settled", {});
+	await stop(h, "quit");
+});
+
+test("before_agent_start：只给来自 QQ 的 run 追加系统规则，且不重复叠加", async () => {
+	writeConfig({ qqbots: [{ name: "rp4", appId: "810094", appSecret: "a" }] });
+	const h = createHarness();
+	await startSession(h);
+	await h.send("你好");
+
+	const options = { promptGuidelines: [] };
+	await h.emit("before_agent_start", { messageType: "user", prompt: "你好", systemPromptOptions: options });
+	assert.equal(options.promptGuidelines.length, 3);
+	assert.match(options.promptGuidelines[1], /锁屏/);
+
+	// 同一次 run 重复触发（如压缩后重试）不叠加
+	await h.emit("before_agent_start", { messageType: "user", prompt: "你好", systemPromptOptions: options });
+	assert.equal(options.promptGuidelines.length, 3);
+
+	// 空闲时本机 TUI 自己开的 run：不加
+	await h.emit("agent_settled", {});
+	const local = { promptGuidelines: [] };
+	await h.emit("before_agent_start", { messageType: "user", prompt: "本机", systemPromptOptions: local });
+	assert.equal(local.promptGuidelines.length, 0);
 	await stop(h, "quit");
 });
 

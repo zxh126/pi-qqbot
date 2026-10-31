@@ -8,6 +8,7 @@ import {
   DEFAULT_SEND_MAX_BYTES,
 } from "./constants";
 import { DEFAULT_COMMANDS, type CommandConfig } from "./slash";
+import { DEFAULT_REMOTE, type RemoteConfig } from "./remote";
 import { DEFAULT_QUEUE_MAX } from "./queue";
 
 export interface QueueConfig {
@@ -65,6 +66,8 @@ export interface QQBotConfig {
   attachments: AttachmentConfig;
   /** 把本机文件发到 QQ */
   files: FilesConfig;
+  /** 「以下对话来自远程用户」提醒与系统提示规则 */
+  remote: RemoteConfig;
 }
 
 export interface FilesConfig {
@@ -96,6 +99,7 @@ export interface QQBotsEntry {
   progress?: Partial<ProgressConfig>;
   attachments?: Partial<AttachmentConfig>;
   files?: Partial<FilesConfig>;
+  remote?: Partial<RemoteConfig>;
 }
 
 /** 校验并归一化后的账号（凭据 + 合并好的完整配置） */
@@ -186,6 +190,11 @@ export function resolveConfig(
     files: {
       enabled: entry.files?.enabled ?? file.files?.enabled ?? true,
       maxBytes: Number(entry.files?.maxBytes ?? file.files?.maxBytes ?? DEFAULT_SEND_MAX_BYTES),
+    },
+    remote: {
+      notice: entry.remote?.notice ?? file.remote?.notice ?? DEFAULT_REMOTE.notice,
+      guidelines: entry.remote?.guidelines ?? file.remote?.guidelines ?? DEFAULT_REMOTE.guidelines,
+      extra: String(entry.remote?.extra ?? file.remote?.extra ?? DEFAULT_REMOTE.extra).trim(),
     },
   };
 }
