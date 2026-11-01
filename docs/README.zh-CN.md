@@ -281,6 +281,13 @@ custom entry 类型名，以及它写在 `~/.pi/agent/` 下的两个配置文件
   该用户下一条「纯数字」消息即执行选择，其它内容（或「取消」）则放弃。没有待选列表时，数字就是普通对话。
 - `/reload` 默认关闭：它会重启 bot，如果新代码加载失败，bot 会一直哑着，只能在主机上救。
   置 `commands.allowReload: true` 才启用。
+- 直接发桥接命令（`/qq reload`、`/qq quit`、`/qq new`、`/qq list fork` …）走**同一套门禁**：子命令会先
+  翻回对应的内置命令名，所以 `commands.allowReload` / `allowQuit` / `allowUpdate` / `allowSession`
+  与忙碌检查全部生效。若按普通扩展命令派发（2.6.1 之前的行为），这些门禁会全被绕过 ——
+  `allowQuit: false` 时发 `/qq quit` 也能关掉主机 pi。自毁类子命令（`reload`、`new`、`quit`、`clone`）
+  会**先回执再派发**，因为动作会换掉它自己用来回执的运行时。
+- 派发回执显示**完整命令**（`已派发 /deploy prod 给 pi。`），超 80 字截断加 `…`；不再只显示首段，
+  把参数吞掉（旧回执是 `已派发 /qq 给 pi。`，看起来像 `/qq reload` 的 `reload` 没生效）。
 - 为什么要绕一层：pi 只对**扩展命令**执行派发（`prompt()` → `_tryExecuteExtensionCommand`），而
   `reload()` / `newSession()` 又只能在命令上下文里调用。于是本扩展注册了 `/qq`，把 `/reload`
   改派成 `/qq reload`。内置命令名是硬编码的（pi 没有把内置清单导出给扩展）；任何不认识的

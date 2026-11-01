@@ -302,6 +302,15 @@ Guards:
   else (or 「取消」) abandons it. A number without a pending list is ordinary chat.
 - `/reload` is off by default: it restarts the bot, and if the new code fails to load the bot stays
   down until someone fixes it on the host. Turn it on with `commands.allowReload: true`.
+- Sending the bridge command yourself (`/qq reload`, `/qq quit`, `/qq new`, `/qq list fork`, …) hits the
+  **same** gates: the sub-command is mapped back to its built-in name first, so `commands.allowReload` /
+  `allowQuit` / `allowUpdate` / `allowSession` and the busy check all apply. Routing it as a plain
+  extension command would have bypassed every gate — with `allowQuit: false`, `/qq quit` could shut the
+  host pi down. Destructive sub-commands (`reload`, `new`, `quit`, `clone`) answer *before* they are
+  dispatched, because they replace the runtime they would answer through.
+- Dispatch receipts echo the **whole** command (`已派发 /deploy prod 给 pi。`) instead of only the first
+  word, truncated at 80 characters with `…`. Previously `/qq reload` was answered with
+  `已派发 /qq 给 pi。`, which looked like the argument had been dropped.
 - Why the indirection: pi only dispatches **extension** commands from a message
   (`prompt()` → `_tryExecuteExtensionCommand`), and `reload()` / `newSession()` are command-context
   APIs. So this extension registers `/qq` and forwards `/reload` → `/qq reload`. Built-in names are

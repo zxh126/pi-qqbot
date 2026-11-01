@@ -5,6 +5,44 @@ and versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
 > Chinese changelog: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)
 
+## [2.6.2] - 2026-11-01
+
+### Fixed
+
+- **`/qq …` bypassed the command gates**: `/qq` is itself an extension command, so sending `/qq reload`,
+  `/qq quit` or `/qq new` landed in the passthrough branch of `routeSlash`, which checks neither
+  `commands.allowReload` / `allowQuit` / `allowUpdate` / `allowSession` nor the busy state (`needsIdle`).
+  With the defaults (`allowQuit: false`) `/qq quit` from QQ could shut the host pi down. `/qq` is now routed
+  *before* passthrough: `bridgeGate()` maps the sub-command back to its built-in name (multi-word sub-commands
+  `list tree` / `list fork` / `list resume` are matched as a whole first) and reuses the same
+  `allowed()` / `needsIdle` checks.
+- **Dispatch receipts swallowed the argument**: `/qq reload` used to be answered with
+  `已派发 /qq 给 pi。` — `parseSlash` only takes the first word as the command name, so it looked like `reload`
+  had been ignored. Receipts and logs now echo the whole command (truncated at 80 characters with `…`).
+
+### Changed
+
+- Destructive bridge sub-commands (`reload` / `new` / `quit` / `clone`) now answer **before** they are
+  dispatched, so the receipt cannot lose the race against `ctx.reload()` / `newSession()`.
+- `/qq sendfile …`, `/qq usage …`, `/qq pick …` and unknown sub-commands no longer get an extra generic
+  receipt (the bridge answers for itself), which removes one useless message.
+- Cleaned up a leftover `+` line in `slash.ts` from an older hand-patched edit
+  (`+reply(formatPicker(picker))` — harmless but dirty).
+
+### Compatibility
+
+- `/reload`, `/new`, `/quit`, `/compact` and friends behave exactly as before; only `/qq <sub>` is now
+  held to the same gates.
+- No config change required: deployments with `allowReload: true` keep working, and `/qq quit` is answered
+  with a refusal when `allowQuit` is false (the default).
+
+### Tests
+
+- New `test/qq-bridge-gate.test.mjs` (21 assertions): sub-command mapping, three gate refusals, busy
+  refusal, receipt-before-dispatch ordering, multi-word sub-commands, receipt truncation, `/reload` regression.
+- Full suite: 274 assertions across 22 test files pass; `tsc --noEmit --strict` is clean for the changed
+  `slash.ts`.
+
 ## [2.6.1] - 2026-11-01
 
 ### Changed

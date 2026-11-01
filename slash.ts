@@ -134,6 +134,33 @@ update: { sub: "update", needsIdle: true, hint: "在线更新 pi-qqbot 并重载
 };
 
 /**
+ * `/qq <sub> [args]` → 对应的 TAKEOVER 条目。
+ *
+ * `/qq` 自己也是**扩展命令**，所以直接发 `/qq reload` 会先命中 passthrough 分支：既不查
+ * `commands.allow*`，也不查 `needsIdle`（等于绕过 `/reload`、`/quit` 的门禁），回执还会
+ * 显示成「已派发 /qq 给 pi。」把参数吞掉。路由前先用这张表把子命令翻回内置命令名，
+ * 复用同一套判定。多词 sub（`list tree` / `list fork` / `list resume`）先整体匹配，再退回首词。
+ */
+export function bridgeGate(args: string): { name: string; takeover: Takeover } | undefined {
+	const lower = args.trim().toLowerCase();
+	if (!lower) return undefined;
+	const entries = Object.entries(TAKEOVER) as [string, Takeover][];
+	const exact = entries.find(([, item]) => item.sub.toLowerCase() === lower);
+	if (exact) return { name: exact[0], takeover: exact[1] };
+	const first = lower.split(/\s+/)[0]!;
+	const byFirst = entries.find(([, item]) => item.sub.split(/\s+/)[0]!.toLowerCase() === first);
+	return byFirst ? { name: byFirst[0], takeover: byFirst[1] } : undefined;
+}
+
+/** 命令被禁用时该提示改哪个配置项 */
+export function gateConfigKey(name: string): string {
+	if (name === "reload") return "allowReload";
+	if (name === "quit") return "allowQuit";
+	if (name === "update") return "allowUpdate";
+	return "allowSession";
+}
+
+/**
  * `/qq <sub>` 里会**换掉运行时**的动作。
  *
  * pi 在它们返回后立刻把旧 `ExtensionCommandContext` 判为 stale：每个 guard getter /
@@ -235,6 +262,11 @@ const allowed = (cfg: CommandConfig, name: string): boolean => {
 	return cfg.allowSession;
 };
 
+/** 回执/日志里展示命令原文：太长就截断，别把 QQ 消息撑爆，也别只显示首段把参数吞掉 */
+function previewCommand(raw: string, max = 80): string {
+	return raw.length > max ? `${raw.slice(0, max)}…` : raw;
+}
+
 /** Route one slash message. Returns "text" when it should be treated as chat. */
 export async function routeSlash(deps: RouteDeps, text: string): Promise<RouteResult> {
 	// 0. `!` / `!!`：主机前端的 shell 快捷方式，扩展 API 够不到 → 明确回执，别当聊天丢给模型
@@ -248,6 +280,36 @@ export async function routeSlash(deps: RouteDeps, text: string): Promise<RouteRe
 	const parsed = parseSlash(text);
 	if (!parsed) return "text";
 	const { name } = parsed;
+
+	// 0.5 `/qq …`：桥接命令自身是扩展命令，落到下面的 passthrough 会**绕开** `commands.allow*`
+	// 与 `needsIdle`（默认配置下 QQ 侧发 `/qq quit` 就能关掉主机），且通用回执只显示 `/qq`。
+	// 这里提前分流：按内置命令的门禁判定，自毁类**先回执再派发**（动作会换掉运行时）。
+	if (name === "qq") {
+		const shown = previewCommand(parsed.raw);
+		const gate = bridgeGate(parsed.args);
+		if (!gate) {
+			deps.log("[cmd] 派发 /qq 桥接命令:", shown);
+			deps.dispatch(parsed.raw);
+			return "dispatched";
+		}
+		const builtin = gate.name;
+		const takeover = gate.takeover;
+		if (!allowed(deps.cfg, builtin)) {
+			deps.log("[cmd] 拒绝 /qq 子命令:", shown, "配置 commands." + gateConfigKey(builtin));
+			await deps.reply(`/${builtin} 在 QQ 侧被禁用（配置 commands.${gateConfigKey(builtin)}）。`);
+			return "handled";
+		}
+		if (takeover.needsIdle && deps.busy) {
+			await deps.reply(`当前有任务在跑，先发 /cancel 取消，再执行 /${builtin}。`);
+			return "handled";
+		}
+		deps.log("[cmd] 派发 /qq 桥接命令:", shown, "gate=", builtin);
+		if (takeover.selfDestroying) {
+			await deps.reply(`已请求 /${builtin}（${takeover.hint}）…`);
+		}
+		deps.dispatch(parsed.raw);
+		return "dispatched";
+	}
 
 	// 0. 输出只走 TUI 通道的扩展命令：桥接或明确回执（必须早于 passthrough）
 	const uiOnly = UI_ONLY[name];
@@ -275,7 +337,7 @@ export async function routeSlash(deps: RouteDeps, text: string): Promise<RouteRe
 			} else if (result === "rejected") {
 				await deps.reply(`队列已满，/${name} 没有排上。发 /queue 查看队列，或 /cancel 清空后重发。`);
 			} else {
-				await deps.reply(`已派发 /${name} 给 pi。`);
+				await deps.reply(`已派发 ${previewCommand(parsed.raw)} 给 pi。`);
 			}
 			return "dispatched";
 		}
@@ -285,8 +347,7 @@ export async function routeSlash(deps: RouteDeps, text: string): Promise<RouteRe
 	const takeover = TAKEOVER[name];
 	if (takeover) {
 		if (!allowed(deps.cfg, name)) {
-			const gate = name === "reload" ? "allowReload" : name === "quit" ? "allowQuit" : "allowSession";
-			await deps.reply(`/${name} 在 QQ 侧被禁用（配置 commands.${gate}）。`);
+			await deps.reply(`/${name} 在 QQ 侧被禁用（配置 commands.${gateConfigKey(name)}）。`);
 			return "handled";
 		}
 		if (takeover.needsIdle && deps.busy) {
@@ -719,7 +780,7 @@ export async function runBridge(
 				return;
 			}
 			const picker: PickerState = { kind, items, openid: store?.pickerOwner ?? null, createdAt: Date.now() };
-	+
+
 			reply(formatPicker(picker));
 			return;
 		}
