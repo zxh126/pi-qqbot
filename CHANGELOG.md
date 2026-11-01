@@ -3,6 +3,31 @@
 本文件记录 pi-qqbot 的版本变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **`!` / `!!` 在 QQ 侧明确回执，不再静默丢给模型**：这两个前缀（含全角 `！` / `！！`）只在 pi 主机
+  TUI / RPC 前端被当成 shell 命令（`interactive-mode` 的 `text.startsWith("!")`、RPC 的 `bash` 控制命令），
+  扩展 API 没有等价能力（`pi.sendUserMessage()` 不分派它们，`pi.exec()` 不过审批、不写会话历史）。现在
+  `routeSlash()` 的第一步就拦下来，回一条说明：为什么不能执行，以及该怎么做（用中文说需求，走 `bash`
+  工具并在执行前审批）。既不执行，也不当聊天送给模型。
+- **`/help` 增补一行**：说明 `!` / `!!` 不支持。
+
+### Changed
+
+- **判定刻意收紧**：只有「前缀 + 非空命令」才算 bang 命令（单独 `!`、`!!`、`!!!`、`/xxx`、句末感叹号
+  `你好!` 都照旧走普通对话），避免把情绪化感叹号吞掉。
+
+### Compatibility
+
+- 纯新增分支：斜杠命令路由、审批、队列、进度、凭据接手都不受影响。
+- 行为变化仅一处：`!xxx` / `!!xxx` 以前是「当作普通正文送给模型」，现在是「回执不执行」。如果之前靠发
+  `!xxx` 让模型自己去调 `bash`，请改成正常描述需求。
+- 带附件的消息仍绕过所有指令路由（含 bang 判定），与原来一致。
+- 测试：新增 `test/bang-notice.test.mjs`（6 例），`npm test` 18 个用例文件全绿。
+- **本批改动未发版**（只进仓库，没执行 `npm publish`）。
+
 ## [2.4.0] - 2026-11-01
 
 ### Added

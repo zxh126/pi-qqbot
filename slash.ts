@@ -17,6 +17,13 @@
  *   3. **built-ins we cannot reach** (`HOST_ONLY`) — reply "run it on the host".
  *   4. **anything else** — treated as ordinary chat text (the caller forwards it).
  *
+ * Messages starting with `!` / `!!` are not slash commands but they are handled here too,
+ * for the same reason: pi only turns them into shell commands in the **TUI / RPC front end**
+ * (`interactive-mode` checks `text.startsWith("!")`, RPC has a `bash` control command), and the
+ * extension API exposes no equivalent (`pi.sendUserMessage()` does not dispatch them,
+ * `pi.exec()` bypasses approval and session history). Forwarding `!ls` to the model would just
+ * confuse it, so the bridge answers with an explicit "not supported in QQ" receipt.
+ *
  * Selection-style commands (`/tree`, `/fork`, `/resume`) answer with a numbered list
  * and accept the number as the next message; the pending list lives in `BridgeStore`.
  *
@@ -43,6 +50,39 @@ export function parseSlash(text: string): SlashCommandText | null {
 	const match = SLASH.exec(text.trim());
 	if (!match) return null;
 	return { name: match[1]!.toLowerCase(), args: (match[2] ?? "").trim(), raw: text.trim() };
+}
+
+export interface BangCommand {
+	/** `!` (run + show output to the model) or `!!` (run, keep output out of the context) */
+	prefix: "!" | "!!";
+	/** whatever followed the prefix */
+	command: string;
+}
+
+/** `!` / `!!`，全角 `！` / `！！` 也认（中文输入法很容易打出全角） */
+const BANG = /^([!！]{1,2})\s*([\s\S]*\S)\s*$/;
+
+/**
+ * 识别 pi 的 shell 快捷前缀。只有「前缀 + 非空命令」才算，单独一个 `!`、`!!!`、`你好!` 都退回普通文本，
+ * 免得把情绪化感叹号当成命令吞掉。
+ */
+export function parseBangCommand(text: string): BangCommand | null {
+	const match = BANG.exec(text.trim());
+	if (!match) return null;
+	const rest = match[2]!.trim();
+	// `!!!ls` 这类：第三个别当成命令内容，整体退回普通文本
+	if (/^[!！]/.test(rest)) return null;
+	return { prefix: match[1]!.replace(/！/g, "!") as "!" | "!!", command: rest };
+}
+
+/** `!` / `!!` 的 QQ 侧回执：说清为什么不能执行、以及该怎么做 */
+export function bangNotice(cmd: BangCommand): string {
+	return [
+		`QQ 侧不支持 ${cmd.prefix} 命令，这一条没有执行。`,
+		`${cmd.prefix} 是主机 pi 里的 shell 快捷方式${cmd.prefix === "!!" ? "（`!!` 还会把输出排除出模型上下文）" : ""}，` +
+			"只有 TUI / RPC 前端认识；扩展 API 没有等价能力，桥接不会假装执行一遍（也不会把这条丢给模型去猜）。",
+		"想在本机跑命令：直接用中文说需求（例如「列一下当前目录里的仓库」），我会调 bash 工具执行，执行前在 QQ 里向你申请审批。",
+	].join("\n");
 }
 
 export type BridgeSub =
@@ -184,6 +224,14 @@ const allowed = (cfg: CommandConfig, name: string): boolean => {
 
 /** Route one slash message. Returns "text" when it should be treated as chat. */
 export async function routeSlash(deps: RouteDeps, text: string): Promise<RouteResult> {
+	// 0. `!` / `!!`：主机前端的 shell 快捷方式，扩展 API 够不到 → 明确回执，别当聊天丢给模型
+	const bang = parseBangCommand(text);
+	if (bang) {
+		deps.log("[cmd] 收到不支持的 shell 前缀:", bang.prefix, bang.command.slice(0, 60));
+		await deps.reply(bangNotice(bang));
+		return "handled";
+	}
+
 	const parsed = parseSlash(text);
 	if (!parsed) return "text";
 	const { name } = parsed;

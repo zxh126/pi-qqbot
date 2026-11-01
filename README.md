@@ -27,6 +27,7 @@ Bridge the **[Pi](https://pi.dev) coding agent** into QQ private (C2C) chats: se
 | **Images & files** | Anything you attach in QQ is downloaded to a temp file and handed to pi as a marked line — `图片路径 <path>` for images, `语音路径` / `视频路径` / `文档路径` / `压缩包路径` / `文件路径` for the rest — and QQ gets a receipt with the counts and paths. pi's `read` tool can open the image, `bash` can process the file. |
 | **Send files to your QQ** | Ask the agent to send a file from the machine (`把 D:\docs\report.pdf 发给我`) or run `/sendfile <path>`; the bot uploads it in 5 MB chunks (QQ rich media) and sends it as an image / video / voice / file card. Images (png/jpg), videos (mp4) and voice (silk) render natively; everything else arrives as a downloadable file card. **Always approved in QQ first.** |
 | **Built-in commands** | `/status`, `/queue`, `/progress` (+ `/progress off` / `on`), `/reset`, `/cancel`, `/sendfile`, `/update`, `/help`. |
+| **`!` / `!!` are answered, not executed** | pi's shell shortcuts only exist inside its TUI / RPC front end, and the extension API exposes no equivalent — so the bot replies with an explanation instead of forwarding `!ls` to the model. Ask in plain language and the agent runs it through the `bash` tool, with a QQ approval first. |
 
 ## Install
 
@@ -264,6 +265,14 @@ Any message that starts with `/` is routed before it can become a chat prompt:
 Host-only (answered, never forwarded to the model): `/settings`, `/hotkeys`, `/changelog`,
 `/trust`, `/login`, `/logout`, `/scoped-models`, `/llama`, `/import`, `/export`, `/share`, `/bug`,
 `/copy`, `/privacy`.
+
+Messages that start with `!` or `!!` (full-width `！` / `！！` included) are **not** shell commands here.
+Those prefixes are expanded only by pi's TUI / RPC front end (`!` runs the command and lets the model see
+the output, `!!` keeps it out of the context), and the extension API has no equivalent — `pi.sendUserMessage()`
+does not dispatch them, and `pi.exec()` bypasses approval and session history. So `!ls` gets a receipt saying it
+was **not executed**; it is never forwarded to the model as prose either. To run something, just ask in words
+— the agent then calls the `bash` tool and asks in QQ before it runs. A lone `!`, `!!!`, or an exclamation
+mark at the end of a sentence is still ordinary chat.
 
 ### TUI-only commands come back to QQ
 
