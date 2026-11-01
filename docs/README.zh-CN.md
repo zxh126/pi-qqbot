@@ -23,7 +23,7 @@
 | **多 bot 同机** | 一份配置里写多个 QQ bot（`qqbots: [...]`，详见 [accounts.md](./accounts.md)），同一台机器上每个 pi 进程按配置顺序接入第一个未上线的 bot；全部在线则待命、每 5 秒重扫，有人退出就接管。别人只是 `/reload` 临时释放的 bot 不会被抢（留 20 秒预约窗口）。接入/接管时会告知当前 bot 名称与工作目录。 |
 | **图片与文件** | QQ 里发来的附件会先下载到临时文件，再以标记行交给 pi——图片是 `图片路径 <path>`，其余按类型是 `语音路径` / `视频路径` / `文档路径` / `压缩包路径` / `文件路径`；QQ 侧收到一条回执（数量、类型、路径）。pi 的 `read` 工具能直接看图片，`bash` 能处理文件。 |
 | **把本机文件发到 QQ** | 让 agent 把机器上的文件发给你（「把 D:\docs\报告.pdf 发给我」）或发 `/sendfile <路径>`；机器人按 5MB 分片上传（QQ 富媒体），图片(png/jpg) / 视频(mp4) / 语音(silk) 直接展示，其余变成可下载的文件卡片。**外发必须先在 QQ 里审批。** |
-| **内置指令** | `/status`、`/queue`、`/progress`、`/reset`、`/cancel`、`/sendfile`、`/help`。 |
+| **内置指令** | `/status`、`/queue`、`/progress`、`/reset`、`/cancel`、`/sendfile`、`/update`、`/help`。 |
 
 ## 安装
 
@@ -53,6 +53,13 @@ pi install ./pi-qqbot
   "queue": {
     "max": 20,
     "ack": true
+  },
+  "commands": {
+    "passthrough": true,
+    "allowReload": false,
+    "allowQuit": false,
+    "allowUpdate": false,
+    "allowSession": true
   },
   "attachments": {
     "enabled": true,
@@ -238,6 +245,7 @@ QQ run 还在跑时插话不处理（那时不会开新的 run）。`/status` �
 | `/clone` | 在当前叶子位置复制整个会话 | `commands.allowSession` |
 | `/resume` | 列出本项目其他会话（编号），回编号即切换 | `commands.allowSession` |
 | `/quit` | 关掉主机上的 pi | `commands.allowQuit`（默认 **false**） |
+| `/update` | 从 npm 更新 pi-qqbot（`pi update`）并重载自己，见[从 QQ 更新自己](#从-qq-更新自己) | `commands.allowUpdate`（默认 **false**） |
 
 只能在主机执行（回执，不转发给模型）：`/settings`、`/hotkeys`、`/changelog`、`/trust`、`/login`、
 `/logout`、`/scoped-models`、`/llama`、`/import`、`/export`、`/share`、`/bug`、`/copy`、`/privacy`。
@@ -354,6 +362,65 @@ pi 的会话一次只跑一轮 agent run，所以串行调度由 bot 自己做�
 像「取消自动同意」「恢复审批」这类**只是长得像**取消的回复仍然走审批分支，自动同意开关行为不变。
 
 其余文本都作为用户消息交给 pi。
+
+### 模型欠费 / key 失效时
+
+provider 报错以前在 QQ 侧等于「没反应」：pi 在 assistant 消息上留下 `stopReason: "error"` +
+服务端原话，但不产生任何正文，所以桥接没有东西可转。现在错误会被归类
+（`billing` / `auth` / `permission` / `rate` / `other`）并回执：
+
+```
+❌ 当前模型的余额/额度不足，暂时无法继续对话
+当前模型：deepseek/deepseek-flash
+服务端原文：402: {"message":"Insufficient Balance (request_id: …)", …}
+
+恢复方式（直接回消息即可，key 我不会写进日志）—
+1. 有新 key：只发 key（任意前缀都行，比如 sk-… / ark-… / AIza…，带引号也认）→ 我更新当前模型所属服务的 key
+2. 换服务商：发「https://api.xxx.com/v1 <你的 key>」→ 我拉它的模型列表，再把编号发给你挑
+3. 先换现成模型：发 /model 看列表，或 /model provider/id 直接切
+```
+
+关键在于**恢复动作本身不需要模型活着**——欠费时 agent 已经不可用了，所以这条链路由确定性代码走：
+
+| 你发 | 机器人做什么 |
+|---|---|
+| `sk-…` / `ark-…` / `AIza…` / 任意一串字符（带 `"引号"` 也认） | 写进 `~/.pi/agent/auth.json`（刚报错的那个 provider），然后用 `GET <baseUrl>/models` **真探测一次**，回执给打码片段与探测结果 |
+| `key <任意 key>` | 同上；带显式前缀，**没欠费时也认** |
+| `https://api.example.com/v1 <你的 key>` | 探测 `/models`（不带版本号时回退 `/v1`）→ 写 `models.json` + 当前进程注册 → 发编号列表 |
+| `endpoint <url> <key> models 模型1,模型2` | 同上，给没有 `/models` 接口的服务用 |
+
+细节：
+
+- **裸 key 只在「刚发生过 402/401」时才当凭据**——否则你随手贴的字符串会被吞掉而不是送给模型；
+  显式 `key …` 形式则任何时候都认。带端点时跟在 url 后面的 key 不做长度/熵的额外限制（`ollama` 这种占位 key 也认）。
+- key 不落日志、不回显：日志里是 `sk-ab…cd`，离开本机的文本统一过 `redactSecrets()`。
+- 写 `auth.json` 用 pi 自己的文件锁 + 原子 rename，**下一次请求就生效**（已实测：磁盘上是坏 key，
+  在 `before_agent_start` 里写新 key，同一进程随即请求成功，不用重启）。
+- `models.json` 按 pi 的文档格式写，重启后仍在；`pi.registerProvider()` 让当前进程立即可用。
+- 新端点的模型参数优先从 pi 内置目录里同 id 模型借（如 `glm-5.3` → `contextWindow: 1e6`、
+  `maxTokens: 131072`、`compat.thinkingFormat: "zai"`）；没借到才用保守默认（128k / 16k），回执会说明。
+- 过滤 `embedding` / `rerank` / 语音 / 生图等非对话 id；最多注册 40 个，前 10 个做成编号。
+
+### 从 QQ 更新自己
+
+```
+你：/update        （或「更新自己」）
+机器人：正在检查 pi-qqbot 更新…
+机器人：发现新版本 v2.3.0 → v2.4.0，开始更新（pi update，最多等 5 分钟）…
+机器人：✅ 已更新到 v2.4.0，正在重载扩展（会话保留，模型上下文不受影响）…
+```
+
+走的是 pi 自己的更新链路，不是另造一套：`npm view @zxh126/pi-qqbot version` 查最新版 →
+`pi update npm:@zxh126/pi-qqbot` 安装（和发版验收用的是同一条命令）→ `/qq reload`（`ctx.reload()`）。
+约束：
+
+- `commands.allowUpdate` 默认 **false**，要在 `pi-qqbot.json` 里显式打开允许 QQ 侧更新。
+- 有任务在跑时拒绝（`needsIdle`），与 `/reload`、`/new` 一致。
+- **版本校验闸门**：`pi update` 之后磁盘 `package.json` 的版本必须等于 registry 版本；不一致
+  （本地提前改过版本号、`pi update` 认为「已是最新」而跳过……）就回执告知并**不重载**。
+- `npm view` / `pi update` 失败时不动任何东西，把错误原文回给 QQ。
+- 安装目录是共享的：其它还在跑旧代码的 pi 进程要各自 reload / 重启才会换新。
+- 自然语言口令刻意收窄：「更新自己」「升级一下插件」「自更新」认，单说「更新」不认。
 
 ## 远程审批
 

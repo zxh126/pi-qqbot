@@ -20,10 +20,13 @@ Bridge the **[Pi](https://pi.dev) coding agent** into QQ private (C2C) chats: se
 | **Slash-command routing** | QQ messages starting with `/` are routed: pi extension commands, prompt templates and `/skill:name` are dispatched to pi; a set of pi built-ins (`/reload`, `/new`, `/compact`, `/session`, `/name`, `/model`, `/thinking`, `/quit`) is taken over; host-only commands are answered instead of being fed to the model. |
 | **Progress reports** | While a run is in progress the bot posts a short progress summary (turns, tool calls, the tool currently running, tokens) every `progress.intervalMs` (default **15 s**). Ask at any time with `/progress` (aliases `/p`, 「进度」). `/progress off` pauses the automatic reports for the rest of the session, `/progress on` brings them back. If a report cannot be delivered the automatic reports stay quiet until you ask again. |
 | **Secret redaction** | Anything leaving the machine is scrubbed first — progress reports, approval prompts, queue previews and the log file: `Authorization` headers (incl. QQ bot tokens), `sk-…` / `ghp_…` / `npm_…` / `AKIA…` / JWTs / PEM blocks, `token=` / `password=` / `--api-key` values, URL `user:pass@`, and long high-entropy strings. |
+| **Billing / auth rescue** | When the provider answers 402 (out of credit), 401 (bad key) or a quota error, the bot does not go silent: it replies in Chinese **naming the model that failed**, quotes the provider's own message, and offers three ways out — send a new API key, send `endpoint + key` to register another service, or `/model` to switch. Plain keys never reach the log. |
+| **Register an endpoint from QQ** | Send `https://api.example.com/v1 <key>` and the bot probes `/models` (falling back to `/v1/models`), filters non-chat ids, writes the provider into `models.json` and registers it in the running process, then sends a **numbered list with context sizes** so you can pick with a single number. Model metadata (`contextWindow`, `maxTokens`, `input`, `thinkingLevelMap`, `compat`) is borrowed from pi's built-in catalog when the same model id is already known there. |
+| **Self-update from QQ** | Send `/update` (or 「更新自己」) and the bot checks npm, runs **`pi update npm:@zxh126/pi-qqbot`**, verifies the on-disk version really changed, then reloads itself through `/qq reload` — no host restart. Off by default (`commands.allowUpdate`). |
 | **Multi-bot on one machine** | Put several QQ bots in one config (`qqbots: [...]`, see [docs/accounts.md](./docs/accounts.md)). Each pi process, in config order, claims the first bot that is not online yet and then verifies its credentials (a wrong secret releases the lock instead of squatting the slot); a process that finds every bot taken stays idle and rescans every 5 s, taking over as soon as one goes offline. A bot whose owner is merely reloading is never snatched (a 20 s reservation is left behind). The bot name is logged, shown in `/status` and prepended to the first QQ reply; taking over from another process also tells you the new working directory. |
 | **Images & files** | Anything you attach in QQ is downloaded to a temp file and handed to pi as a marked line — `图片路径 <path>` for images, `语音路径` / `视频路径` / `文档路径` / `压缩包路径` / `文件路径` for the rest — and QQ gets a receipt with the counts and paths. pi's `read` tool can open the image, `bash` can process the file. |
 | **Send files to your QQ** | Ask the agent to send a file from the machine (`把 D:\docs\report.pdf 发给我`) or run `/sendfile <path>`; the bot uploads it in 5 MB chunks (QQ rich media) and sends it as an image / video / voice / file card. Images (png/jpg), videos (mp4) and voice (silk) render natively; everything else arrives as a downloadable file card. **Always approved in QQ first.** |
-| **Built-in commands** | `/status`, `/queue`, `/progress` (+ `/progress off` / `on`), `/reset`, `/cancel`, `/sendfile`, `/help`. |
+| **Built-in commands** | `/status`, `/queue`, `/progress` (+ `/progress off` / `on`), `/reset`, `/cancel`, `/sendfile`, `/update`, `/help`. |
 
 ## Install
 
@@ -54,6 +57,13 @@ Then create `~/.pi/agent/pi-qqbot.json`:
     "max": 20,
     "ack": true
   },
+  "commands": {
+    "passthrough": true,
+    "allowReload": false,
+    "allowQuit": false,
+    "allowUpdate": false,
+    "allowSession": true
+  },
   "attachments": {
     "enabled": true,
     "dir": "",
@@ -83,7 +93,7 @@ Then create `~/.pi/agent/pi-qqbot.json`:
 | `streaming` | `false` | Reserved, streaming is not enabled in v1 |
 | `approve.tools` | `["bash","powershell","write","edit"]` | Tools that require approval; tools annotated `destructiveHint` are always gated too |
 | `approve.remember` | `true` | Remember the decision per tool inside the session (no more prompts for that tool) |
-| `commands` | see below | Slash-command routing gates: `passthrough`, `allowReload`, `allowQuit`, `allowSession` |
+| `commands` | see below | Slash-command routing gates: `passthrough`, `allowReload`, `allowQuit`, `allowUpdate`, `allowSession` |
 | `progress.enabled` | `true` | Post periodic progress reports while a task is running (read at session start — restart or `/new` after changing; at runtime use `/progress off`) |
 | `progress.intervalMs` | `15000` | Interval of those reports (env override: `PI_QQBOT_PROGRESS_MS`) |
 | `queue.max` | `20` | How many messages may wait while a task runs; `0` disables queueing (busy messages are refused as before) |
@@ -249,6 +259,7 @@ Any message that starts with `/` is routed before it can become a chat prompt:
 | `/clone` | duplicate the current session at its current leaf | `commands.allowSession` |
 | `/resume` | list the project's other sessions (numbered), answer with a number to switch | `commands.allowSession` |
 | `/quit` | shuts the host pi down | `commands.allowQuit` (default **false**) |
+| `/update` | updates pi-qqbot from npm (`pi update`) and reloads itself — see [Self-update](#self-update-from-qq) | `commands.allowUpdate` (default **false**) |
 
 Host-only (answered, never forwarded to the model): `/settings`, `/hotkeys`, `/changelog`,
 `/trust`, `/login`, `/logout`, `/scoped-models`, `/llama`, `/import`, `/export`, `/share`, `/bug`,
@@ -380,6 +391,74 @@ are queued instead of racing it), and reply with a confirmation. If `agent_settl
 as before.
 
 Anything else is forwarded to pi as a user message.
+
+### When the model runs out of credit
+
+A provider error used to look like silence in QQ: pi records `stopReason: "error"` plus the provider's
+message on the assistant message and produces no text at all, so there was nothing to forward. Now the
+failure is classified (`billing` / `auth` / `permission` / `rate` / `other`) and reported:
+
+```
+❌ 当前模型的余额/额度不足，暂时无法继续对话
+当前模型：deepseek/deepseek-flash
+服务端原文：402: {"message":"Insufficient Balance (request_id: …)", …}
+
+恢复方式（直接回消息即可，key 我不会写进日志）—
+1. 有新 key：只发 key（任意前缀都行，比如 sk-… / ark-… / AIza…，带引号也认）→ 我更新当前模型所属服务的 key
+2. 换服务商：发「https://api.xxx.com/v1 <你的 key>」→ 我拉它的模型列表，再把编号发给你挑
+3. 先换现成模型：发 /model 看列表，或 /model provider/id 直接切
+```
+
+The reply names the model that actually failed, and the recovery path needs no working model — that is the
+whole point, since the agent itself is unusable at that moment.
+
+**Send a new key** — after a 402/401, a message that is just a key (`sk-…`, `ark-…`, `AIza…`, a plain hex
+key, even a dummy `ollama` when it comes with an endpoint) is taken as a credential, not as chat:
+
+| You send | What the bot does |
+|---|---|
+| `sk-…` / `ark-…` / `AIza…` / any single token (also `"quoted"`) | writes it into `~/.pi/agent/auth.json` for the provider that just failed, then **verifies it with `GET <baseUrl>/models`** and replies with a masked fragment and the probe result |
+| `key <secret>` | same, and it also works when the model is *not* failing (explicit prefix) |
+| `https://api.example.com/v1 <key>` | probes `/models` (falls back to `/v1`), writes the provider into `models.json`, registers it in the running process, then sends a numbered model list |
+| `endpoint <url> <key> models m1,m2` | same, for services without a `/models` endpoint |
+
+Details that matter:
+
+- A bare token is only treated as a key **while a 402/401 is still the last thing that happened** — otherwise a random
+  pasted string would be swallowed instead of reaching the model. The explicit `key …` form is always accepted.
+- Keys are never written to the log or echoed back; replies show `sk-ab…cd`, and `redactSecrets()` runs over everything
+  that leaves the machine.
+- `auth.json` is written with pi's own lockfile and an atomic rename, so pi picks the new key up on the next request
+  (verified: an invalid key on disk + a write during `before_agent_start` → the same process succeeds without a restart).
+- `models.json` is written in pi's documented format, so the provider survives restarts; `pi.registerProvider()` makes it
+  usable immediately in the running process.
+- Model metadata for a newly registered endpoint is borrowed from pi's built-in catalog when the same model id exists
+  there (e.g. `glm-5.3` → `contextWindow: 1e6`, `maxTokens: 131072`, `compat.thinkingFormat: "zai"`). Unknown ids fall
+  back to conservative defaults (`128k` / `16k`) and the reply says so.
+- Non-chat ids (`embedding`, `rerank`, `tts`, `cogview`, …) are filtered out; at most 40 models are registered and the
+  first 10 are offered as numbers.
+
+### Self-update from QQ
+
+```
+you: /update          (or 「更新自己」)
+bot: 正在检查 pi-qqbot 更新…
+bot: 发现新版本 v2.3.0 → v2.4.0，开始更新（pi update，最多等 5 分钟）…
+bot: ✅ 已更新到 v2.4.0，正在重载扩展（会话保留，模型上下文不受影响）…
+```
+
+This is pi's own update path, not a re-implementation: `npm view @zxh126/pi-qqbot version` to learn the latest,
+`pi update npm:@zxh126/pi-qqbot` (the same command the release checklist uses) to install it, then `/qq reload`
+(`ctx.reload()`). Guard rails:
+
+- `commands.allowUpdate` defaults to **false** — enable it in `pi-qqbot.json` if you want QQ to be able to update itself.
+- Refuses while a task is running (`needsIdle`), like `/reload` and `/new`.
+- **Version verification gate**: after `pi update`, the on-disk `package.json` version must equal the registry version.
+  If it does not (npm version already bumped locally, `pi update` deciding "already latest", …) the bot reports it and
+  **does not reload**.
+- A failing `npm view` or `pi update` leaves the bot untouched; the error is echoed to QQ.
+- The installation directory is shared: other pi processes still running the old code keep running it until they reload.
+- Natural-language triggers are narrow on purpose — 「更新自己」「升级一下插件」「自更新」 yes, a bare 「更新」 no.
 
 ## Remote approval
 

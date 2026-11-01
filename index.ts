@@ -48,6 +48,38 @@ import {
   resolveRemoteConfig,
 } from "./remote";
 import { redactSecrets } from "./redact";
+import {
+  isUpdateSelfIntent,
+  runSelfUpdate,
+  installedVersion,
+  checkLatestVersion,
+  applyUpdate,
+  shellRunner,
+} from "./selfupdate";
+import {
+  billingNotice,
+  borrowModelMeta,
+  classifyProviderError,
+  errorNotice,
+  existingProviderIds,
+  filterChatModelIds,
+  formatModelPicker,
+  kindLabel,
+  maskSecret,
+  MODEL_PICK_LIMIT,
+  modelLabel,
+  normalizeBaseUrl,
+  parseCredentialMessage,
+  probeEndpoint,
+  providerIdForEndpoint,
+  providerModelConfig,
+  updateProviderKey,
+  upsertEndpointProvider,
+  type CredentialIntake,
+  type ErrorContext,
+  type ProviderErrorKind,
+  type ProbeResult,
+} from "./billing";
 import { ReplyBuffer } from "./stream-buffer";
 import { splitText } from "./util/chunk";
 
@@ -111,6 +143,14 @@ interface State {
   localHandoffPending: boolean;
   /** 最终答案发送失败时缓存，下一条消息时补发 */
   undelivered: { openid: string; text: string } | null;
+  /** 本轮 run 中模型接口返回的错误（分类 + 已脱敏原文），结束时转告 QQ */
+  lastError: ErrorContext | null;
+  /** 最近一次欠费/鉴权失败：让用户直接发来的新 key 知道该落到哪个 provider */
+  billing: { kind: ProviderErrorKind; provider: string; modelId: string; at: number } | null;
+  /** 最近一次真正生效的模型（带 baseUrl，用于探测新 key 是否有效） */
+  lastModel: { provider: string; modelId: string; baseUrl?: string } | null;
+  /** 只读的 command/session 上下文：拿 modelRegistry 借内置目录里的模型元数据 */
+  registryCtx: ExtensionContext | null;
   /** 附件下载 401/403 时重试用的凭据（接入后由 applyClaim 注入） */
   getToken: (() => Promise<string>) | null;
   /** 仅测试用：替换附件落盘时的 fetch */
@@ -151,6 +191,10 @@ export function createInitialState(): State {
     lastRunOrigin: null,
     localHandoffPending: false,
     undelivered: null,
+    lastError: null,
+    billing: null,
+    lastModel: null,
+    registryCtx: null,
     getToken: null,
     attachmentFetch: null,
     restBase: null,
@@ -231,6 +275,8 @@ export default function (
     state.ctx = ctx;
     state.cancelled = false;
     state.runStarted = true;
+    state.lastError = null;
+    syncModelFromCtx(state, ctx);
     clearCancelTimer(state);
     state.progress.start();
     state.progressPaused = false;
@@ -265,7 +311,25 @@ export default function (
 
   pi.on("message_end", (event) => {
     const message = (event as any).message;
-    if (message?.role === "assistant") state.progress.addUsage(message.usage);
+    if (message?.role !== "assistant") return;
+    state.progress.addUsage(message.usage);
+    // 接口报错（402 余额不足 / 401 鉴权失败 / 5xx 等）：pi 把 provider 返回的原文塞进
+    // errorMessage，且不会有任何 text_delta —— 不记下来 QQ 侧就是「没反应」。
+    if (message.stopReason === "error") {
+      const raw = String(message.errorMessage ?? "未知错误");
+      const kind = classifyProviderError(raw);
+      const detail = redactSecrets(raw).replace(/\s+/g, " ").trim().slice(0, 600);
+      const model = [message.provider, message.model].filter(Boolean).join("/") || null;
+      state.lastError = { kind, detail, model };
+      if (message.provider && message.model) {
+        state.lastModel = {
+          provider: String(message.provider),
+          modelId: String(message.model),
+          baseUrl: state.lastModel?.baseUrl,
+        };
+      }
+      log("[reply] 本轮模型接口报错:", kindLabel(kind), model ?? "", detail);
+    }
   });
 
   // ---- 事件：run 结束，发回复，然后接着跑队列里的下一条 ----
@@ -275,6 +339,10 @@ export default function (
     state.progress.stop();
     const cancelled = state.cancelled;
     const text = state.replyBuffer.take();
+    const errorInfo = state.lastError;
+    state.lastError = null;
+    // 本轮吐出了正文 = 模型跑通了：欠费状态作废，避免把用户下一条正文误当成 key
+    if (text && !cancelled) state.billing = null;
     const openid = state.currentOpenid;
     state.currentOpenid = null;
     state.busy = false;
@@ -283,6 +351,28 @@ export default function (
     state.runStarted = false;
     if (cancelled) {
       log("[reply] 本轮已被取消，丢弃半截回复（长度", text.length, "）");
+    } else if (!text && errorInfo && openid && state.api) {
+      // 欠费/鉴权类失败：除了报错，还要把「怎么恢复」和「当前是哪家服务」讲清楚，
+      // 并记住上下文，让用户直接把新 key / 新 endpoint 发过来就能用。
+      const recoverable =
+        errorInfo.kind === "billing" || errorInfo.kind === "auth" || errorInfo.kind === "permission";
+      if (recoverable) {
+        const [provider, ...rest] = String(errorInfo.model ?? "").split("/");
+        state.billing = {
+          kind: errorInfo.kind,
+          provider: provider || state.lastModel?.provider || "",
+          modelId: rest.join("/") || state.lastModel?.modelId || "",
+          at: Date.now(),
+        };
+        log("[billing] 记为可恢复的接口失败:", kindLabel(errorInfo.kind), errorInfo.model ?? "?");
+      }
+      const notice = recoverable ? billingNotice(errorInfo) : errorNotice(errorInfo);
+      log("[reply] 本轮接口报错，转告 QQ：", notice.split("\n")[0]);
+      for (const chunk of splitText(notice)) {
+        await state.api.sendC2C(openid, chunk).catch((e) => {
+          log("[reply] 错误提示发送失败:", String(e));
+        });
+      }
     } else if (text && openid && state.api) {
       log("[reply] agent_settled，回复 openid=", openid, "text=", text.slice(0, 80));
       let delivered = true;
@@ -365,7 +455,9 @@ export default function (
   });
 
   // ---- 事件：session_start 选/抢 qqbot + 启动网关 ----
-  pi.on("session_start", async (event) => {
+  pi.on("session_start", async (event, ctx) => {
+    // 只读地存一份上下文：注册新 endpoint 时要拿 modelRegistry 借内置目录的模型元数据
+    state.registryCtx = ctx ?? state.registryCtx;
     const { accounts, errors } = loadAccounts();
     for (const message of errors) log("[setup] 配置问题:", message);
     if (accounts.length === 0) {
@@ -634,6 +726,8 @@ export default function (
         log("[/qq] 桥接失败:", String(e));
         reply(`/${sub} 执行失败：${String(e).slice(0, 200)}`);
       }
+      // 命令可能换了模型（/model、编号选择）：同步一份给「欠费后发新 key」用
+      syncModelFromCtx(state, ctx);
     },
   });
 
@@ -836,6 +930,156 @@ function onDispatchError(pi: ExtensionAPI, state: State, job: QueuedJob, error: 
   const api = state.api;
   if (api) void replyTo(api, state, job.openid, `这条消息执行失败：${message}`);
   drainQueue(pi, state);
+}
+
+/**
+ * 同步一份「当前真正生效的模型」到 state：
+ * 1. 欠费后用户发新 key 时，要知道落到哪个 provider；
+ * 2. 探测新 key 需要 baseUrl，只有 ctx.model 里有。
+ */
+function syncModelFromCtx(state: State, ctx: any): void {
+  const model = ctx?.model;
+  if (!model?.provider || !model?.id) return;
+  state.lastModel = {
+    provider: String(model.provider),
+    modelId: String(model.id),
+    baseUrl: typeof model.baseUrl === "string" ? model.baseUrl : state.lastModel?.baseUrl,
+  };
+}
+
+/** 把检测用的 fetch 换成注入实现（单测用），默认 globalThis.fetch */
+function probeFetch(state: State): typeof fetch {
+  return state.attachmentFetch ?? fetch;
+}
+
+/** 裸 key 只在欠费上下文里认（平时贴一串随机字符不应当被吞掉）；带显式前缀的总认 */
+export function shouldAcceptCredential(billing: boolean, intake: CredentialIntake | null): boolean {
+  return !!intake && (intake.explicit || billing);
+}
+
+/**
+ * 欠费/鉴权失败后，用户在 QQ 里直接发来的凭据：
+ *   - 新 key → 写 auth.json（并真探测一次）
+ *   - endpoint + key → 写 models.json + registerProvider（当前进程立即生效），
+ *     再把模型列表做成编号选择发回给用户。
+ * 明文 key 不进日志、不回显（只回 maskSecret 片段）。
+ */
+async function handleCredentialIntake(
+  pi: ExtensionAPI,
+  state: State,
+  api: QQApi,
+  msg: QQMessage,
+  intake: CredentialIntake,
+): Promise<void> {
+  const reply = async (text: string) => {
+    await replyTo(api, state, msg.openid, text);
+  };
+  const target = state.lastModel;
+
+  if (intake.kind === "key") {
+    const provider = target?.provider || state.billing?.provider || "";
+    if (!provider) {
+      await reply(
+        "我还不知道当前用的是哪个 provider。先发 /model 看当前模型，或发「https://api.xxx.com/v1 <你的 key>」注册新服务。",
+      );
+      return;
+    }
+    log("[billing] 收到新 key", maskSecret(intake.key), "provider=", provider);
+    const written = await updateProviderKey(provider, intake.key);
+    if (!written.ok) {
+      await reply(`❌ 写入 auth.json 失败：${written.error ?? "未知错误"}`);
+      return;
+    }
+    const modelLabel =
+      target && target.provider === provider
+        ? `${provider}/${target.modelId}`
+        : state.billing
+          ? `${provider}/${state.billing.modelId}`
+          : provider;
+    const baseUrl = target?.baseUrl ?? null;
+    let probe: ProbeResult | null = null;
+    if (baseUrl) {
+      probe = await probeEndpoint(baseUrl, intake.key, probeFetch(state));
+      log("[billing] 新 key 探测:", baseUrl, probe.ok ? "ok" : `失败 ${probe.error ?? probe.status ?? "?"}`);
+    }
+    const lines = [`✅ 已更新 ${provider} 的 key（${maskSecret(intake.key)}），当前模型：${modelLabel}`];
+    if (probe?.ok) {
+      lines.push(`探测通过（${probe.url} 返回 ${probe.ids.length} 个模型）：直接再发一次刚才的问题就行。`);
+    } else if (probe) {
+      lines.push(`已保存，但探测没通过：${probe.error ?? "未知原因"}。key 可能无效，或该服务没有 /models 接口。`);
+    } else {
+      lines.push("没记录到 baseUrl，无法自动探测；发一条普通消息就能验证是否生效。");
+    }
+    state.billing = null;
+    await reply(lines.join("\n"));
+    return;
+  }
+
+  // ---- endpoint + key：注册新 provider，然后让用户选模型 ----
+  const base = normalizeBaseUrl(intake.baseUrl);
+  log("[billing] 收到 endpoint", base, "key=", maskSecret(intake.key), "显式模型=", intake.models.length);
+  const probe = await probeEndpoint(intake.baseUrl, intake.key, probeFetch(state));
+  const rawIds = intake.models.length > 0 ? intake.models : probe.ids;
+  if (rawIds.length === 0) {
+    const why = probe.ok
+      ? "该服务的 /models 没有返回任何模型"
+      : `探测失败：${probe.error ?? `HTTP ${probe.status ?? "?"}`}`;
+    await reply(
+      [
+        `❌ ${base} 暂时用不了（${why}）`,
+        "如果它没有 /models 接口，可以带上模型 id 再发一次：",
+        "<endpoint> <key> models 模型1,模型2",
+      ].join("\n"),
+    );
+    return;
+  }
+  const providerId = providerIdForEndpoint(intake.baseUrl, existingProviderIds());
+  // `/models` 通常只给 id，没有上下文窗/输出上限；先从 pi 已有目录里同 id 的模型借（
+  // 比如 glm-5.3 在 zai / zai-coding-cn 下已带 contextWindow=1e6、maxTokens=131072）。
+  const catalog = (state.registryCtx?.modelRegistry?.getAll?.() ?? []) as any[];
+  const ids = filterChatModelIds(rawIds.slice(0, 40));
+  if (ids.length === 0) {
+    await reply(`❌ ${base} 只返回了非对话类模型（embedding/rerank 等），没法当聊天模型用。`);
+    return;
+  }
+  const metas = ids.map((id) => borrowModelMeta(id, catalog, base));
+  const models = ids.map((id, index) => providerModelConfig(id, metas[index]));
+  const borrowed = metas.filter(Boolean).length;
+  log("[billing] 模型元数据：共", ids.length, "个，借到", borrowed, "个");
+  const written = await upsertEndpointProvider({
+    providerId,
+    baseUrl: intake.baseUrl,
+    apiKey: intake.key,
+    models,
+  });
+  if (!written.ok) {
+    await reply(`❌ 写入 models.json 失败：${written.error ?? "未知错误"}`);
+    return;
+  }
+  // models.json 负责重启后仍在；registerProvider 让当前进程立刻能用（无需 /reload）
+  try {
+    pi.registerProvider(providerId, {
+      name: `QQ 接入 (${providerId})`,
+      baseUrl: base,
+      api: "openai-completions",
+      apiKey: intake.key,
+      models: models as any,
+    });
+  } catch (error) {
+    log("[billing] registerProvider 失败（重启后仍可用）:", String(error).slice(0, 160));
+  }
+  state.picker = {
+    kind: "model",
+    items: models.slice(0, MODEL_PICK_LIMIT).map((model, index) => ({
+      id: `${providerId}/${model.id}`,
+      label: modelLabel(model.id, metas[index]),
+    })),
+    openid: msg.openid,
+    createdAt: Date.now(),
+  };
+  state.billing = null;
+  log("[billing] 已注册 provider", providerId, "模型数", models.length, "→ 发编号选择");
+  await reply(formatModelPicker(providerId, base, models, borrowed));
 }
 
 /** 当前任务结束后，取队列里的下一条开始执行（空闲时才会真的派发） */
@@ -1063,9 +1307,50 @@ export async function handleMessage(
       }
     }
 
+    // 欠费/鉴权失败后的「凭据接手」：用户直接发 key，或 endpoint + key。
+    // 裸 key 只在欠费上下文里认（平时用户贴一串随机字符不该被吞掉）；带显式前缀的总认。
+    if (!hasAttachment) {
+      const intake = parseCredentialMessage(incoming);
+      if (shouldAcceptCredential(!!state.billing, intake) && intake) {
+        log("[billing] 识别为凭据接手:", intake.kind, intake.explicit ? "(显式)" : "(裸 key)");
+        await handleCredentialIntake(pi, state, api, msg, intake);
+        return;
+      }
+    }
+
     // 取消指令优先于审批解析：「取消」不该被当成审批动作；取消也永不入队
     if (isCancelIntent(msg.content)) {
       await handleCancel(pi, state, api, msg.openid);
+      return;
+    }
+
+    // 「更新自己」：在线升级 pi-qqbot（npm + pi update + 重载），优先于斜杠路由
+    if (isUpdateSelfIntent(msg.content)) {
+      if (!cfg.commands?.allowUpdate) {
+        await replyTo(api, state, msg.openid, "自我更新在 QQ 侧被禁用（配置 commands.allowUpdate=true 可开启）。也可直接发 /update。");
+        return;
+      }
+      if (isBusy(state)) {
+        await replyTo(api, state, msg.openid, "当前有任务在跑，先发 /cancel 取消，再更新。");
+        return;
+      }
+      await runSelfUpdate({
+        currentVersion: installedVersion(),
+        checkLatest: () => checkLatestVersion(shellRunner),
+        applyUpdate: () => applyUpdate(shellRunner),
+        versionAfterUpdate: () => installedVersion(),
+        reply: (text) => replyTo(api, state, msg.openid, text),
+        // 更新后走 pi 自己的 reload：sendUserMessage("/qq reload") 与 takeover 同路径
+        reload: () => {
+          try {
+            void Promise.resolve(pi.sendUserMessage("/qq reload", { expandPromptTemplates: true })).catch((error) =>
+              log("[update] 重载派发失败:", String((error as any)?.message ?? error)),
+            );
+          } catch (error) {
+            log("[update] 重载派发异常:", String(error));
+          }
+        },
+      });
       return;
     }
 

@@ -161,6 +161,7 @@ export function resolveConfig(
       passthrough: entry.commands?.passthrough ?? file.commands?.passthrough ?? DEFAULT_COMMANDS.passthrough,
       allowReload: entry.commands?.allowReload ?? file.commands?.allowReload ?? DEFAULT_COMMANDS.allowReload,
       allowQuit: entry.commands?.allowQuit ?? file.commands?.allowQuit ?? DEFAULT_COMMANDS.allowQuit,
+      allowUpdate: entry.commands?.allowUpdate ?? file.commands?.allowUpdate ?? DEFAULT_COMMANDS.allowUpdate,
       allowSession: entry.commands?.allowSession ?? file.commands?.allowSession ?? DEFAULT_COMMANDS.allowSession,
     },
     queue: {

@@ -77,6 +77,7 @@ interface Takeover {
  */
 export const TAKEOVER: Readonly<Record<string, Takeover>> = {
 	reload: { sub: "reload", selfDestroying: true, needsIdle: true, hint: "重新加载扩展/技能/模板/主题" },
+update: { sub: "update", needsIdle: true, hint: "在线更新 pi-qqbot 并重载（npm + pi update）" },
 	new: { sub: "new", selfDestroying: true, needsIdle: true, hint: "开启新的 pi 会话" },
 	compact: { sub: "compact", needsIdle: true, hint: "压缩上下文（可带自定义指令）" },
 	quit: { sub: "quit", selfDestroying: true, needsIdle: true, hint: "退出主机上的 pi" },
@@ -116,6 +117,8 @@ export interface CommandConfig {
 	allowReload: boolean;
 	/** allow /quit (stops the host pi process) */
 	allowQuit: boolean;
+	/** allow /update (npm + pi update + reload：在线升级 pi-qqbot 自己) */
+	allowUpdate: boolean;
 	/** allow session-level commands: /new, /compact, /session, /name, /model, /thinking, /tree, /fork, /clone, /resume */
 	allowSession: boolean;
 }
@@ -124,6 +127,7 @@ export const DEFAULT_COMMANDS: CommandConfig = {
 	passthrough: true,
 	allowReload: false,
 	allowQuit: false,
+	allowUpdate: false,
 	allowSession: true,
 };
 
@@ -172,6 +176,7 @@ export type RouteResult = "dispatched" | "handled" | "text";
 const allowed = (cfg: CommandConfig, name: string): boolean => {
 	if (name === "reload") return cfg.allowReload;
 	if (name === "quit") return cfg.allowQuit;
+	if (name === "update") return cfg.allowUpdate;
 	// 发文件不属于会话操作：由 files.enabled + QQ 审批把关
 	if (name === "sendfile") return true;
 	return cfg.allowSession;
@@ -259,10 +264,10 @@ function formatTokens(value: number | null | undefined): string {
 }
 
 // ---------------------------------------------------------------------------
-// pickers (tree / fork / resume)
+// pickers (tree / fork / resume / model)
 // ---------------------------------------------------------------------------
 
-export type PickerKind = "tree" | "fork" | "resume";
+export type PickerKind = "tree" | "fork" | "resume" | "model";
 
 export interface PickerItem {
 	/** entry id (tree/fork) */
@@ -295,6 +300,7 @@ const KIND_LABEL: Record<PickerKind, string> = {
 	tree: "会话树节点",
 	fork: "可分叉的用户消息",
 	resume: "本项目的其他会话",
+	model: "新接入服务的模型",
 };
 
 function previewText(content: unknown): string {
@@ -609,6 +615,19 @@ export async function runBridge(
 			await ctx.reload();
 			return;
 		}
+		case "update": {
+			// 完整流程在 selfupdate.ts：检查 npm → pi update → 校验版本 → ctx.reload()
+			const { runSelfUpdate, installedVersion, checkLatestVersion, applyUpdate } = await import("./selfupdate");
+			await runSelfUpdate({
+				currentVersion: installedVersion(),
+				checkLatest: () => checkLatestVersion(),
+				applyUpdate: () => applyUpdate(),
+				versionAfterUpdate: () => installedVersion(),
+				reply: (text) => Promise.resolve(reply(text)),
+				reload: () => ctx.reload(),
+			});
+			return;
+		}
 		case "new": {
 			await ctx.newSession();
 			return;
@@ -656,6 +675,23 @@ export async function runBridge(
 				return;
 			}
 			if (store) store.picker = null;
+			// 欠费接手：清单是「provider/model」，选了就切过去
+			if (picker.kind === "model") {
+				const [provider, ...rest] = String(item.id ?? "").split("/");
+				const modelId = rest.join("/");
+				const found = provider && modelId ? ctx.modelRegistry?.find?.(provider, modelId) : undefined;
+				if (!found) {
+					reply(`模型 ${item.id ?? "?"} 已不在目录里（models.json 可能改过），发 /model 重新看看。`);
+					return;
+				}
+				const ok = await pi.setModel(found);
+				reply(
+					ok
+						? `已切换到 ${provider}/${modelId}，直接发问题就行。`
+						: `切换到 ${provider}/${modelId} 失败（这个服务没有凭据？）`,
+				);
+				return;
+			}
 			if (picker.kind === "tree") {
 				reply(`正在跳转到第 ${index} 个节点…`);
 				await ctx.navigateTree(item.id);
