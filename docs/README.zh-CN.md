@@ -285,6 +285,10 @@ custom entry 类型名，以及它写在 `~/.pi/agent/` 下的两个配置文件
   `reload()` / `newSession()` 又只能在命令上下文里调用。于是本扩展注册了 `/qq`，把 `/reload`
   改派成 `/qq reload`。内置命令名是硬编码的（pi 没有把内置清单导出给扩展）；任何不认识的
   `/xxx` 都会退回当普通文字。
+- 桥接命令不会在「换掉运行时」之后再去碰旧 ctx：`reload` / `update` / `new` / `clone` / `quit`
+  （以及 `tree` / `fork` / `resume` 的编号选择）会让旧 `ExtensionCommandContext` 立刻失效，之后**读任何
+  属性** pi 都会抛 `This extension ctx is stale after session replacement or reload`。这些情况下模型缓存同步
+  直接跳过（`REPLACES_RUNTIME` + 防御式读取），不再多报一条错误。
 
 ### 忙碌时的队列
 

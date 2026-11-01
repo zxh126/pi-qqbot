@@ -19,13 +19,27 @@
 - **判定刻意收紧**：只有「前缀 + 非空命令」才算 bang 命令（单独 `!`、`!!`、`!!!`、`/xxx`、句末感叹号
   `你好!` 都照旧走普通对话），避免把情绪化感叹号吞掉。
 
+### Fixed
+
+- **`/qq reload` 不再报 `This extension ctx is stale after session replacement or reload`**（`/new`、
+  `/clone`、`/resume`、`/fork`、`/tree` 的编号选择同理）：`runBridge()` 之后处理器还要 `syncModelFromCtx()`
+  读一次 `ctx.model`，而 `reload()` / `newSession()` / `fork()` / `switchSession()` / `navigateTree()`
+  一返回，pi 就把旧 `ExtensionCommandContext` 的**每个 guard getter 都变成抛错**（`runner.js` 的
+  `createCommandContext` 刻意保留 lazy descriptors）。现在：新增 `REPLACES_RUNTIME`
+  （`reload` / `update` / `new` / `quit` / `clone`），换过运行时就直接跳过 ctx 收尾；`syncModelFromCtx()`
+  自身也容错（`pick` 选 tree/fork/resume 这类运行时才知道的分支靠它兜底）；桥接抛错后也不再继续碰 ctx。
+  回归用例 `test/bridge-stale-ctx.test.mjs` 用「替换后任何 getter 都抛 stale」的假 ctx 复现原报错栈
+  （`syncModelFromCtx` ← `handler`）：修前 3 例失败、修后 5 例全绿。
+
 ### Compatibility
 
 - 纯新增分支：斜杠命令路由、审批、队列、进度、凭据接手都不受影响。
 - 行为变化仅一处：`!xxx` / `!!xxx` 以前是「当作普通正文送给模型」，现在是「回执不执行」。如果之前靠发
   `!xxx` 让模型自己去调 `bash`，请改成正常描述需求。
 - 带附件的消息仍绕过所有指令路由（含 bang 判定），与原来一致。
-- 测试：新增 `test/bang-notice.test.mjs`（6 例），`npm test` 18 个用例文件全绿。
+- `/reload`、`/update`、`/new`、`/clone` 的**功能**还是原来的（会话确实被替换/重载），只是不再多报一条错误。
+- 测试：新增 `test/bang-notice.test.mjs`（6 例）、`test/bridge-stale-ctx.test.mjs`（5 例），
+  `npm test` 19 个用例文件全绿。
 - **本批改动未发版**（只进仓库，没执行 `npm publish`）。
 
 ## [2.4.0] - 2026-11-01

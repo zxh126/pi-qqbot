@@ -132,6 +132,18 @@ update: { sub: "update", needsIdle: true, hint: "在线更新 pi-qqbot 并重载
 	sendfile: { sub: "sendfile", needsArgs: true, hint: "把本机文件发送到你的 QQ" },
 };
 
+/**
+ * `/qq <sub>` 里会**换掉运行时**的动作。
+ *
+ * pi 在它们返回后立刻把旧 `ExtensionCommandContext` 判为 stale：每个 guard getter /
+ * 方法都会抛 `This extension ctx is stale after session replacement or reload`。
+ * 所以调用方在这几个动作之后不能再碰 ctx（读 `ctx.model` 也算）。
+ *
+ * `/qq pick` 选 tree / fork / resume 时同样会换运行时，但运行时才知道选的是哪一类，
+ * 调用方对它靠 `syncModelFromCtx()` 内部的 try/catch 兜底。
+ */
+export const REPLACES_RUNTIME: ReadonlySet<string> = new Set(["reload", "update", "new", "quit", "clone"]);
+
 /** pi built-ins that the extension API cannot reach at all. */
 export const HOST_ONLY: ReadonlySet<string> = new Set([
 	"settings",

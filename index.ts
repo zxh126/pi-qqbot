@@ -36,7 +36,7 @@ import { AuthManager } from "./qq/auth";
 import { QQApi } from "./qq/api";
 import { createGatewayUrlFetcher, QQGateway, QQMessage } from "./qq/gateway";
 import { Approver } from "./approver";
-import { parsePickIndex, pickerExpired, routeSlash, runBridge, type PickerState } from "./slash";
+import { parsePickIndex, pickerExpired, REPLACES_RUNTIME, routeSlash, runBridge, type PickerState } from "./slash";
 import { agoLabel, MessageQueue, previewText, type QueuedJob } from "./queue";
 import { ProgressTracker } from "./progress";
 import {
@@ -725,8 +725,12 @@ export default function (
       } catch (e) {
         log("[/qq] 桥接失败:", String(e));
         reply(`/${sub} 执行失败：${String(e).slice(0, 200)}`);
+        return;
       }
-      // 命令可能换了模型（/model、编号选择）：同步一份给「欠费后发新 key」用
+      // 命令可能换了模型（/model、编号选择）：同步一份给「欠费后发新 key」用。
+      // 但 reload / update / new / quit / clone 会把运行时换掉，pi 立刻把旧 ctx 判为 stale，
+      // 这时再读 ctx.model 就是错的（新实例会自己同步）——直接跳过，不发多余的错误。
+      if (REPLACES_RUNTIME.has(sub)) return;
       syncModelFromCtx(state, ctx);
     },
   });
@@ -936,9 +940,18 @@ function onDispatchError(pi: ExtensionAPI, state: State, job: QueuedJob, error: 
  * 同步一份「当前真正生效的模型」到 state：
  * 1. 欠费后用户发新 key 时，要知道落到哪个 provider；
  * 2. 探测新 key 需要 baseUrl，只有 ctx.model 里有。
+ *
+ * ctx 可能是 **stale** 的：`reload()` / `newSession()` / `fork()` / `switchSession()` / `navigateTree()`
+ * 之后 pi 会把旧 ctx 的每个 guard getter 都变成抛错（"This extension ctx is stale after session
+ * replacement or reload"）。这只是个顺带的缓存，读不到就算了，不能让错误冒到命令处理器外面。
  */
 function syncModelFromCtx(state: State, ctx: any): void {
-  const model = ctx?.model;
+  let model: any;
+  try {
+    model = ctx?.model;
+  } catch {
+    return;
+  }
   if (!model?.provider || !model?.id) return;
   state.lastModel = {
     provider: String(model.provider),

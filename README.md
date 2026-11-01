@@ -307,6 +307,10 @@ Guards:
   APIs. So this extension registers `/qq` and forwards `/reload` → `/qq reload`. Built-in names are
   hard-coded here because pi does not export its built-in list; any unknown `/word` falls back to
   plain text.
+- The bridged command never touches the command ctx after a session replacement: `reload` / `update` / `new` /
+  `clone` / `quit` (and the `tree` / `fork` / `resume` picks) invalidate it, and pi then throws
+  `This extension ctx is stale after session replacement or reload` on **any** property access. The model
+  cache sync is skipped in those cases instead (`REPLACES_RUNTIME` + a guarded read).
 
 ### Queueing while busy
 
