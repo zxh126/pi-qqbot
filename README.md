@@ -525,7 +525,7 @@ Debug logs are written to `~/.pi/agent/pi-qqbot-<name>.log` (one file per bot, s
 
 ## Changelog
 
-See [CHANGELOG.md](./CHANGELOG.md) — every release with what changed and why. The progress-report
+See [CHANGELOG.en.md](./CHANGELOG.en.md) — every release with what changed and why. (中文：[CHANGELOG.zh-CN.md](./CHANGELOG.zh-CN.md)) The progress-report
 pause/resume (`/progress off` / `on`) landed in **1.5.0**; multi-bot auto-claiming in **2.0.0**;
 receiving QQ images/files (saved to temp files and handed to pi as `图片路径 <path>`) in **2.1.0**;
 sending local files to QQ (`qq_send_file` / `/sendfile`, chunked rich-media upload) in **2.2.0**.

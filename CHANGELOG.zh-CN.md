@@ -3,6 +3,15 @@
 本文件记录 pi-qqbot 的版本变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+> 英文版 changelog：[CHANGELOG.en.md](CHANGELOG.en.md)
+
+## [2.6.1] - 2026-11-01
+
+### Changed
+
+- **changelog 分语种**：中文版更名 `CHANGELOG.zh-CN.md`，新增英文版 `CHANGELOG.en.md`（含全部历史版本）；
+  README.md（英文）引用 `CHANGELOG.en.md`，docs/README.zh-CN.md 引用 `CHANGELOG.zh-CN.md`。
+
 ## [2.6.0] - 2026-11-01
 
 ### Added
