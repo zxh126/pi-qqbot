@@ -27,13 +27,24 @@ export interface QQMessage {
   quotedText?: string;
 }
 
-export interface QQGatewayOptions {
+/** 按钮点击回调（INTERACTION_CREATE）*/
+ export interface QQInteractionEvent {
+  id?: string;
+  scene?: string;
+  user_openid?: string;
+  group_openid?: string;
+  group_member_openid?: string;
+  data?: { resolved?: { button_data?: string; button_id?: string } };
+ }
+
+ export interface QQGatewayOptions {
   getGatewayUrl: () => Promise<string>;
   getToken: () => Promise<string>;
   intents: number;
   connected: () => void;
   disconnected: () => void;
   message: (msg: QQMessage) => Promise<void> | void;
+  interaction: (event: QQInteractionEvent) => void | Promise<void>;
   reconnectBaseMs?: number;
   maxSeen?: number;
 }
@@ -154,8 +165,10 @@ export class QQGateway {
       case OP_DISPATCH: {
         this.lastSeq = pkt.s ?? this.lastSeq;
         const d = pkt.d ?? {};
-        if (this.isDuplicate(pkt.id ?? String(d.msg_id ?? d.id ?? ""))) return;
-        this.handleDispatch(pkt.t ?? "", d);
+        const t = pkt.t ?? "";
+        // interaction 有 5 秒 ACK 要求：平台重投时也必须再回应，不能按消息去重
+        if (t !== "INTERACTION_CREATE" && this.isDuplicate(pkt.id ?? String(d.msg_id ?? d.id ?? ""))) return;
+        this.handleDispatch(t, d);
         break;
       }
     }
@@ -203,6 +216,10 @@ export class QQGateway {
       this.reconnectAttempt = 0;
       log("[gateway] RESUMED 会话恢复");
       this.opts.connected();
+      return;
+    }
+    if (t === "INTERACTION_CREATE") {
+      this.opts.interaction(d as QQInteractionEvent);
       return;
     }
     if (t === "C2C_MESSAGE_CREATE") {

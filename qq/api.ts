@@ -1,4 +1,5 @@
 import { MAX_REPLIES_PER_MSG_ID } from "../constants";
+import type { InlineKeyboard } from "./keyboard";
 
 export interface QQApiOptions {
   restBase: string;
@@ -9,6 +10,8 @@ export interface QQApiOptions {
 export interface SendOptions {
   msgId?: string;
   format?: "text" | "markdown";
+  /** 内联键盘：仅随 markdown 消息发送（官方要求），text 格式或回退时自动丢弃 */
+  keyboard?: InlineKeyboard;
 }
 
 export interface MediaSendOptions {
@@ -78,6 +81,18 @@ export class QQApi {
     await this.postWithRetry(openid, body);
   }
 
+  /** 回应按钮互动（INTERACTION_CREATE）：平台要求 5 秒内 ACK，否则客户端一直 loading */
+  async acknowledgeInteraction(interactionId: string, code: number): Promise<void> {
+    const fetchFn = this.opts.fetchFn ?? fetch;
+    const token = await this.opts.getToken();
+    const res = await fetchFn(`${this.opts.restBase}/interactions/${interactionId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Authorization: `QQBot ${token}` },
+      body: JSON.stringify({ code }),
+    });
+    if (!res.ok) throw new Error(`acknowledgeInteraction failed: HTTP ${res.status} ${await res.text()}`);
+  }
+
   private async doSend(openid: string, content: string, options: SendOptions): Promise<void> {
     const format = options.format ?? "text";
     let msgId = options.msgId;
@@ -92,6 +107,8 @@ export class QQApi {
         body.msg_id = msgId;
         body.msg_seq = seq;
       }
+      // 键盘只随 markdown 发送；回退 text 时自然不带（fmt === "text" 不挂）
+      if (fmt === "markdown" && options.keyboard) body.keyboard = options.keyboard;
       return body;
     };
     try {

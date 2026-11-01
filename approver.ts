@@ -99,8 +99,8 @@ export class Approver {
   render(seq: number, opts: { strict?: boolean } = {}): string {
     const item = this.pending.get(seq);
     const hint = opts.strict
-      ? `回「同意 ${seq}」或「拒绝 ${seq}」，需单独确认。`
-      : `回「同意 ${seq}」或「拒绝 ${seq}」；想全部放行回「以后都同意」。`;
+      ? `点下方按钮，或回「同意 ${seq}」/「拒绝 ${seq}」，需单独确认。`
+      : `点下方按钮，或回「同意 ${seq}」/「拒绝 ${seq}」；想全部放行回「以后都同意」。`;
     return [`[审批 #${seq}] ${item?.summary ?? ""}`, hint].join("\n");
   }
 

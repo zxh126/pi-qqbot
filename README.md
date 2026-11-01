@@ -90,7 +90,7 @@ Then create `~/.pi/agent/pi-qqbot.json`:
 | `appId` / `appSecret` | required | Credentials of your QQ Open Platform bot |
 | `sandbox` | `false` | Set `true` while the bot is not yet published (sandbox environment) |
 | `allowlist` | `[]` | openid allowlist; empty means no restriction |
-| `markdownReply` | `false` | QQ private chat does not support markdown, keep `false` |
+| `markdownReply` | `false` | Reply with QQ markdown messages (msg_type=2) so GFM tables render; approval and selection lists then carry inline buttons (custom keyboards need platform enablement). Needs the bot's markdown permission; falls back to plain text on send failure |
 | `streaming` | `false` | Reserved, streaming is not enabled in v1 |
 | `approve.tools` | `["bash","powershell","write","edit"]` | Tools that require approval; tools annotated `destructiveHint` are always gated too |
 | `approve.remember` | `true` | Remember the decision per tool inside the session (no more prompts for that tool) |

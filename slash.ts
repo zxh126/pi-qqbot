@@ -34,6 +34,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { PI_AGENT_DIR } from "./constants";
+ import { buildPickerKeyboard, type InlineKeyboard } from "./qq/keyboard";
 
 export interface SlashCommandText {
 	/** command name without the leading slash, lower-cased (`skill:name` keeps its colon) */
@@ -664,7 +665,7 @@ export async function runBridge(
 	arg: string,
 	ctx: any,
 	pi: any,
-	reply: (text: string) => void,
+	reply: (text: string, keyboard?: InlineKeyboard) => void,
 	store?: BridgeStore,
 ): Promise<void> {
 	const level = String(sub ?? "").toLowerCase();
@@ -718,7 +719,7 @@ export async function runBridge(
 				return;
 			}
 			const picker: PickerState = { kind, items, openid: store?.pickerOwner ?? null, createdAt: Date.now() };
-			if (store) store.picker = picker;
+	+
 			reply(formatPicker(picker));
 			return;
 		}

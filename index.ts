@@ -6,6 +6,7 @@ import {
   REST_BASE_PROD,
   REST_BASE_SANDBOX,
   INTENT_GROUP_AND_C2C,
+  INTENT_INTERACTION,
   PASSIVE_WINDOW_MS,
   APPROVAL_TIMEOUT_MS,
   DISPATCH_RETRY_MS,
@@ -34,7 +35,7 @@ import { log, configureLog } from "./logger";
 import { claimAny, startClaimRetry, reserveBeforeRelease, readOwner, type Claim } from "./lock";
 import { AuthManager } from "./qq/auth";
 import { QQApi } from "./qq/api";
-import { createGatewayUrlFetcher, QQGateway, QQMessage } from "./qq/gateway";
+import { createGatewayUrlFetcher, QQGateway, QQMessage, type QQInteractionEvent } from "./qq/gateway";
 import { Approver } from "./approver";
 import { parsePickIndex, pickerExpired, REPLACES_RUNTIME, routeSlash, runBridge, type PickerState } from "./slash";
 import { agoLabel, MessageQueue, previewText, type QueuedJob } from "./queue";
@@ -82,6 +83,14 @@ import {
 } from "./billing";
 import { ReplyBuffer } from "./stream-buffer";
 import { splitText } from "./util/chunk";
+import {
+  buildApprovalKeyboard,
+  buildPickerKeyboard,
+  decodeButtonData,
+  type ApprovalButtonData,
+  type InlineKeyboard,
+  type PickButtonData,
+} from "./qq/keyboard";
 
 /** 发送本机文件的工具名 */
 const QQ_SEND_FILE_TOOL = "qq_send_file";
@@ -114,7 +123,7 @@ interface State {
   /** 发出列表的 QQ 用户：只有他能回编号 */
   pickerOwner: string | null;
   /** /qq 桥接命令的回执通道（每次收到 QQ 消息时刷新） */
-  bridgeReply: ((text: string) => void) | null;
+  bridgeReply: ((text: string, keyboard?: InlineKeyboard) => void) | null;
   /** 本轮已被用户取消：settle 时丢弃半截回复 */
   cancelled: boolean;
   /** 忙碌时收到的任务：当前任务 settle 后逐条执行 */
@@ -369,7 +378,7 @@ export default function (
       const notice = recoverable ? billingNotice(errorInfo) : errorNotice(errorInfo);
       log("[reply] 本轮接口报错，转告 QQ：", notice.split("\n")[0]);
       for (const chunk of splitText(notice)) {
-        await state.api.sendC2C(openid, chunk).catch((e) => {
+        await state.api.sendC2C(openid, chunk, { format: replyFormat(state) }).catch((e) => {
           log("[reply] 错误提示发送失败:", String(e));
         });
       }
@@ -377,7 +386,7 @@ export default function (
       log("[reply] agent_settled，回复 openid=", openid, "text=", text.slice(0, 80));
       let delivered = true;
       for (const chunk of splitText(text)) {
-        await state.api.sendC2C(openid, chunk).catch((e) => {
+        await state.api.sendC2C(openid, chunk, { format: replyFormat(state) }).catch((e) => {
           delivered = false;
           log("[reply] 发送失败:", String(e));
         });
@@ -427,10 +436,13 @@ export default function (
     log("[approve] 工具需要审批:", summary);
     const { seq, done } = state.approver.register(summary, () => {
       // 超时通知
-      state.api?.sendC2C(openid, `审批 #${seq} 已超时，已自动拒绝。`).catch(() => {});
+      state.api?.sendC2C(openid, `审批 #${seq} 已超时，已自动拒绝。`, { format: replyFormat(state) }).catch(() => {});
     });
     await state.api
-      .sendC2C(openid, state.approver.render(seq, { strict: forced }))
+      .sendC2C(openid, state.approver.render(seq, { strict: forced }), {
+        format: replyFormat(state),
+        keyboard: buildApprovalKeyboard(seq, { strict: forced }),
+      })
       .catch(() => {});
     const decision = await done;
 
@@ -574,10 +586,24 @@ export default function (
       const gateway = new QQGateway({
         getGatewayUrl: createGatewayUrlFetcher(restBase, () => auth.getToken()),
         getToken: () => auth.getToken(),
-        intents: INTENT_GROUP_AND_C2C,
+        intents: INTENT_GROUP_AND_C2C | INTENT_INTERACTION,
         connected: () => {},
         disconnected: () => {},
         message: (msg) => handleMessage(pi, state, api, state.cfg ?? cfg, msg),
+        interaction: (event) => {
+          // 先同步路由（settle 审批 / 派发选择），再立即 ACK（平台要求 5 秒内回应）
+          let matched = false;
+          try {
+            matched = handleInteraction(pi, state, event);
+          } catch (e) {
+            log("[interaction] 按钮处理异常:", String(e));
+          }
+          if (event.id) {
+            void api.acknowledgeInteraction(String(event.id), matched ? 0 : 3).catch((e) => {
+              log("[interaction] ACK 失败:", String(e));
+            });
+          }
+        },
       });
       state.gateway = gateway;
       log("[lock] 启动 QQ 网关");
@@ -709,7 +735,7 @@ export default function (
       const space = trimmed.indexOf(" ");
       const sub = (space === -1 ? trimmed : trimmed.slice(0, space)).toLowerCase();
       const rest = (space === -1 ? "" : trimmed.slice(space + 1)).trim();
-      const reply = (text: string) => state.bridgeReply?.(text);
+      const reply = (text: string, keyboard?: InlineKeyboard) => state.bridgeReply?.(text, keyboard);
       // 发本机文件不需要命令上下文，先于 runBridge 处理
       if (sub === "sendfile") {
         try {
@@ -886,8 +912,8 @@ function startJob(pi: ExtensionAPI, state: State, job: QueuedJob) {
   state.currentOpenid = job.openid;
   state.lastOpenid = job.openid;
   state.pickerOwner = job.openid;
-  state.bridgeReply = (text: string) => {
-    void replyTo(state.api!, state, job.openid, text);
+  state.bridgeReply = (text: string, keyboard?: InlineKeyboard) => {
+    void replyTo(state.api!, state, job.openid, text, keyboard);
   };
   state.busy = true;
   state.cancelled = false;
@@ -984,8 +1010,8 @@ async function handleCredentialIntake(
   msg: QQMessage,
   intake: CredentialIntake,
 ): Promise<void> {
-  const reply = async (text: string) => {
-    await replyTo(api, state, msg.openid, text);
+  const reply = async (text: string, keyboard?: InlineKeyboard) => {
+    await replyTo(api, state, msg.openid, text, keyboard);
   };
   const target = state.lastModel;
 
@@ -1092,7 +1118,7 @@ async function handleCredentialIntake(
   };
   state.billing = null;
   log("[billing] 已注册 provider", providerId, "模型数", models.length, "→ 发编号选择");
-  await reply(formatModelPicker(providerId, base, models, borrowed));
+  await reply(formatModelPicker(providerId, base, models, borrowed), buildPickerKeyboard(state.picker?.items ?? []));
 }
 
 /** 当前任务结束后，取队列里的下一条开始执行（空闲时才会真的派发） */
@@ -1305,8 +1331,8 @@ export async function handleMessage(
             return;
           }
           state.pickerOwner = msg.openid;
-          state.bridgeReply = (text: string) => {
-            void replyTo(api, state, msg.openid, text);
+          state.bridgeReply = (text: string, keyboard?: InlineKeyboard) => {
+            void replyTo(api, state, msg.openid, text, keyboard);
           };
           log("[cmd] 选择编号", index, "kind=", state.picker.kind);
           pi.sendUserMessage(`/qq pick ${index}`, { expandPromptTemplates: true });
@@ -1370,8 +1396,8 @@ export async function handleMessage(
     // 斜杠命令路由：pi 扩展命令 → 可接管的内置命令 → 仅主机可用的内置命令 → 普通文字
     state.lastOpenid = msg.openid;
     state.pickerOwner = msg.openid;
-    state.bridgeReply = (text: string) => {
-      void replyTo(api, state, msg.openid, text);
+    state.bridgeReply = (text: string, keyboard?: InlineKeyboard) => {
+      void replyTo(api, state, msg.openid, text, keyboard);
     };
     const routed = hasAttachment
       ? ("text" as const)
@@ -1592,12 +1618,18 @@ export async function handleMessage(
   }
 }
 
+/** 配置 markdownReply=true 时统一走 QQ markdown 消息（msg_type=2）；无权限时 api 层自动回退纯文本 */
+function replyFormat(state: State): "text" | "markdown" {
+  return state.cfg?.markdownReply ? "markdown" : "text";
+}
+
 async function replyTo(
   api: QQApi,
   state: State,
   openid: string,
   text: string,
-  format: "text" | "markdown" = "text",
+  format: "text" | "markdown" | "auto" = "auto",
+  keyboard?: InlineKeyboard,
 ): Promise<boolean> {
   // 本进程刚接入 / 刚接管这个 qqbot：第一条回执带上身份与工作目录
   if (state.claimNote) {
@@ -1605,19 +1637,98 @@ async function replyTo(
     state.claimNote = null;
     text = `${note}\n${text}`;
   }
+  const fmt = format === "auto" ? replyFormat(state) : format;
   const ref = state.passiveRefs.get(openid);
   let delivered = true;
   for (const chunk of splitText(text)) {
     const usePassive = !!ref && Date.now() - ref.receivedAt < PASSIVE_WINDOW_MS;
     try {
-      await api.sendC2C(openid, chunk, usePassive ? { msgId: ref.msgId, format } : { format });
-      log("[reply] 已发送 (passive=", usePassive, "):", chunk.slice(0, 50));
+      await api.sendC2C(openid, chunk, usePassive ? { msgId: ref.msgId, format: fmt, keyboard } : { format: fmt, keyboard });
+      log("[reply] 已发送 (passive=", usePassive, ", format=", fmt, "):", chunk.slice(0, 50));
     } catch (e) {
       delivered = false;
       log("[reply] 发送失败:", String(e));
     }
   }
   return delivered;
+}
+
+/** 审批按钮：按 seq 匹配 pending，settle 后 tool_call 的 done 继续原流程 */
+function handleApprovalButton(state: State, openid: string, button: ApprovalButtonData): boolean {
+  const api = state.api;
+  if (!api) return false;
+  if (button.d === "always") {
+    state.approver.setAutoAllow(true);
+    const n = state.approver.allowAll();
+    log("[approve] 按钮开启自动同意，放行", n, "个待审批");
+    void replyTo(
+      api,
+      state,
+      openid,
+      [
+        `已开启自动同意：本会话内需审批的工具全部放行${n > 0 ? `，已放行 ${n} 个待审批请求` : ""}。`,
+        "回复「取消自动同意」或 /new 恢复逐条审批。",
+      ].join("\n"),
+    );
+    return true;
+  }
+  if (button.d === "allow" || button.d === "deny") {
+    const decision = button.d === "allow" ? "allow" : "block";
+    const ok = state.approver.confirm(button.s, decision);
+    const text = !ok
+      ? `#${button.s} 不存在或已超时`
+      : decision === "allow"
+        ? `已批准 #${button.s}`
+        : `已拒绝 #${button.s}`;
+    void replyTo(api, state, openid, text);
+    return ok; // 过期卡片 → false → ACK 重复操作
+  }
+  return false;
+}
+
+/** 选择按钮：等价于「回复编号」，复用 /qq pick 派发路径 */
+function handlePickButton(pi: ExtensionAPI, state: State, openid: string, button: PickButtonData): boolean {
+  const api = state.api;
+  const picker = state.picker;
+  if (!api || !picker || pickerExpired(picker)) return false;
+  if (picker.openid !== openid) return false; // 只认发起人点击
+  if (button.i < 1 || button.i > picker.items.length) return false;
+  if (isBusy(state)) {
+    void replyTo(api, state, openid, "当前有任务在跑，先发 /cancel 取消，再选择。");
+    return true;
+  }
+  state.picker = null;
+  state.pickerOwner = openid;
+  state.bridgeReply = (text: string, keyboard?: InlineKeyboard) => {
+    void replyTo(api, state, openid, text, keyboard);
+  };
+  log("[cmd] 按钮选择编号", button.i, "kind=", picker.kind);
+  try {
+    void Promise.resolve(pi.sendUserMessage(`/qq pick ${button.i}`, { expandPromptTemplates: true })).catch(
+      (e) => log("[cmd] 按钮派发失败:", String(e)),
+    );
+  } catch (e) {
+    log("[cmd] 按钮派发异常:", String(e));
+  }
+  return true;
+}
+
+/**
+ * 按钮点击统一入口（INTERACTION_CREATE）：
+ * 按 button_data 顶层 t 字段路由到审批/选择；返回是否命中（命中 → ACK 0，未命中 → ACK 3）。
+ * 回复动作全部 fire-and-forget：本函数保持同步，保证 5 秒 ACK 窗口。
+ */
+export function handleInteraction(pi: ExtensionAPI, state: State, event: QQInteractionEvent): boolean {
+  const button = decodeButtonData(event.data?.resolved?.button_data);
+  const openid = String(event.user_openid ?? "");
+  if (!button || !openid) return false;
+  // 白名单校验与消息路径一致
+  if (state.cfg?.allowlist && state.cfg.allowlist.length > 0 && !state.cfg.allowlist.includes(openid)) {
+    return false;
+  }
+  if (button.t === "approval") return handleApprovalButton(state, openid, button);
+  if (button.t === "pick") return handlePickButton(pi, state, openid, button);
+  return false;
 }
 
 /** 用户问进度的表达（忙碌时用来区分「排队」和「问进度」） */

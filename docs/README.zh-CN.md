@@ -87,7 +87,7 @@ pi install ./pi-qqbot
 | `appId` / `appSecret` | 必填 | QQ 开放平台机器人凭据 |
 | `sandbox` | `false` | 未提审上线的 bot 用 `true`（沙箱环境） |
 | `allowlist` | `[]` | openid 白名单，空 = 不限制 |
-| `markdownReply` | `false` | QQ 单聊不支持 markdown，保持 `false` |
+| `markdownReply` | `false` | 用 QQ markdown 消息（msg_type=2）回复，GFM 表格可渲染，审批与选择列表附带内联按钮（自定义按钮需平台内邀开通）；需要该 bot 的 markdown 权限，发送失败自动回退纯文本 |
 | `streaming` | `false` | 预留，v1 未启用流式 |
 | `approve.tools` | `["bash","powershell","write","edit"]` | 需要审批的工具名；带 `destructiveHint` 注解的工具同样会拦截 |
 | `approve.remember` | `true` | 会话内按工具记住决策（同类工具不再重复询问） |
