@@ -3,7 +3,7 @@
 本文件记录 pi-qqbot 的版本变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [2.4.1] - 2026-11-01
 
 ### Added
 
@@ -40,7 +40,8 @@
 - `/reload`、`/update`、`/new`、`/clone` 的**功能**还是原来的（会话确实被替换/重载），只是不再多报一条错误。
 - 测试：新增 `test/bang-notice.test.mjs`（6 例）、`test/bridge-stale-ctx.test.mjs`（5 例），
   `npm test` 19 个用例文件全绿。
-- **本批改动未发版**（只进仓库，没执行 `npm publish`）。
+- 升级无痛：配置格式、命令名、审批与队列语义均未变；`!` / `!!` 之前就是「不执行」，只是从「静默丢给模型」
+  改成「明确回执」。
 
 ## [2.4.0] - 2026-11-01
 
@@ -134,8 +135,6 @@
 - `test/accounts.test.mjs` 再加 2 个用例：本机接管只更正一次（`/status` 显示来源）；交接待定会被新的 QQ 轮覆盖，
   `source=extension` 的 input 不算接管。
 - `test/remote-notice.test.mjs` 加 `qq-local-handoff` 的 tag 与文案断言。
-
-## [Unreleased]
 
 ## [2.2.1] - 2026-02-11
 
