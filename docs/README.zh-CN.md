@@ -12,9 +12,9 @@
 |---|---|
 | **对话驱动 agent** | QQ 单聊消息送入当前 pi 会话，AI 的回复发回 QQ（长文本自动分片）。 |
 | **消息队列** | 正在处理任务时，后续 QQ 消息会被**排队**而不是被拒；当前任务结束（settled）后按到达顺序自动逐条执行。`/cancel` 是例外——立即生效并清空队列。 |
-| **远程审批** | pi 执行 `bash` / `powershell` / `write` / `edit`，或任何带 `destructiveHint` 注解的工具前，先在 QQ 里申请审批。 |
+| **远程审批** | pi 执行 `bash` / `powershell` / `write` / `edit`，或任何带 `destructiveHint` 注解的工具前，先在 QQ 里申请审批（`markdownReply` 开启时审批卡片带内联按钮，文本回复同样有效）。 |
 | **远程上下文提醒** | **每个会话第一次真正把 QQ 消息交给 pi 跑起来**时，才告诉它「对话来自远程 QQ 用户、本机可能锁屏」：桌面截屏 / 屏幕 OCR / UI 自动化 / 带界面的浏览器默认禁用，要图就离屏渲染再用 `qq_send_file` 发回。仅载入扩展、或本机 TUI 直接对话时都不注入；上下文压缩后自动重新注入。 |
-| **会话级「以后都同意」** | 回复「以后都同意」，**当前会话**内所有审批请求直接放行，连已经挂起的那条也一起放行。 |
+| **会话级「以后都同意」** | 点审批卡片上的 🚀 以后都同意（或回复「以后都同意」），**当前会话**内所有审批请求直接放行，连已经挂起的那条也一起放行。 |
 | **单实例锁** | 只有一个 pi 进程作为宿主连接 QQ，其余待命，宿主退出后自动接管。 |
 | **中断正在运行的任务** | 发 `/cancel`（或「取消」/「停止」），当前任务立刻中断 —— QQ 回复、待审批工具调用、写到一半的回答、排队中的消息一并清理。 |
 | **斜杠命令路由** | 以 `/` 开头的 QQ 消息会先被路由：pi 的扩展命令、prompt 模板、`/skill:name` 交给 pi 派发；一部分 pi 内置命令（`/reload`、`/new`、`/compact`、`/session`、`/name`、`/model`、`/thinking`、`/quit`）由本扩展接管；只能在主机执行的内置命令直接回执，不会送给模型。 |
@@ -241,10 +241,10 @@ QQ run 还在跑时插话不处理（那时不会开新的 run）。`/status` �
 | `/name [名字]` | 查看或设置会话名 | `commands.allowSession` |
 | `/model [provider/model]` | 列出可用模型或切换 | `commands.allowSession` |
 | `/thinking [等级]` | 查看或设置思考等级 | `commands.allowSession` |
-| `/tree` | 列出会话树上的分支点（编号），回编号即跳转 | `commands.allowSession` |
-| `/fork` | 列出之前的用户消息（编号），回编号即从该处分叉 | `commands.allowSession` |
+| `/tree` | 列出会话树上的分支点（编号），回编号或点按钮即跳转 | `commands.allowSession` |
+| `/fork` | 列出之前的用户消息（编号），回编号或点按钮即从该处分叉 | `commands.allowSession` |
 | `/clone` | 在当前叶子位置复制整个会话 | `commands.allowSession` |
-| `/resume` | 列出本项目其他会话（编号），回编号即切换 | `commands.allowSession` |
+| `/resume` | 列出本项目其他会话（编号），回编号或点按钮即切换 | `commands.allowSession` |
 | `/quit` | 关掉主机上的 pi | `commands.allowQuit`（默认 **false**） |
 | `/update` | 从 npm 更新 pi-qqbot（`pi update`）并重载自己，见[从 QQ 更新自己](#从-qq-更新自己) | `commands.allowUpdate`（默认 **false**） |
 
@@ -277,7 +277,7 @@ custom entry 类型名，以及它写在 `~/.pi/agent/` 下的两个配置文件
   —— 先发 `/cancel`。
 - prompt 模板与 `/skill:name` 会开启一轮 agent run，因此忙碌时会像普通消息一样**排队**
   （见 [忙碌时的队列](#忙碌时的队列)）；自己管理 LLM 交互的扩展命令仍然立即执行。
-- 选择型命令（`/tree`、`/fork`、`/resume`）会回一个最多 10 项的编号列表，只对该用户有效、10 分钟内有效；
+- 选择型命令（`/tree`、`/fork`、`/resume`）会回一个最多 10 项的编号列表（`markdownReply` 开启时附带点选按钮），只对该用户有效、10 分钟内有效；
   该用户下一条「纯数字」消息即执行选择，其它内容（或「取消」）则放弃。没有待选列表时，数字就是普通对话。
 - `/reload` 默认关闭：它会重启 bot，如果新代码加载失败，bot 会一直哑着，只能在主机上救。
   置 `commands.allowReload: true` 才启用。
@@ -441,7 +441,10 @@ provider 报错以前在 QQ 侧等于「没反应」：pi 在 assistant 消息�
 要本会话内全部放行，回复「以后都同意」（可用「取消自动同意」关闭）。
 ```
 
-回复用语（审批关键词以中文为主，也支持英文别名）：
+`markdownReply: true` 时卡片附带 ✅ 允许一次 / ❌ 拒绝 / 🚀 以后都同意 三个按钮，点按钮与回复等价；
+强制审批工具（`qq_send_file`）只显示前两个按钮。无论是否带按钮，文本回复始终有效。
+
+回复用语（审批关键词以中文为主，也支持英文别名；有按钮时点卡片按钮更快）：
 
 | 意图 | 回复 |
 |---|---|
