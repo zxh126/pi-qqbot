@@ -75,6 +75,9 @@ export interface FilesConfig {
   enabled: boolean;
   /** 单个文件上限（字节，默认 30MB；QQ 硬限 200MB） */
   maxBytes: number;
+  /** 外发文件强制审批：true = 每次单独确认，不吃「以后都同意」/会话记忆；
+   *  false（默认）= 按普通审批规则（在 approve.tools 里才问） */
+  forceApproval: boolean;
 }
 
 /**
@@ -191,6 +194,7 @@ export function resolveConfig(
     files: {
       enabled: entry.files?.enabled ?? file.files?.enabled ?? true,
       maxBytes: Number(entry.files?.maxBytes ?? file.files?.maxBytes ?? DEFAULT_SEND_MAX_BYTES),
+      forceApproval: entry.files?.forceApproval ?? file.files?.forceApproval ?? false,
     },
     remote: {
       notice: entry.remote?.notice ?? file.remote?.notice ?? DEFAULT_REMOTE.notice,

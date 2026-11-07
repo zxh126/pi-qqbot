@@ -22,7 +22,7 @@
 | **敏感信息脱敏** | 离开本机的文本先脱敏——进度摘要、审批提示、队列预览、日志文件：`Authorization` 头（含 QQ bot token）、`sk-…`/`ghp_…`/`npm_…`/`AKIA…`/JWT/PEM、`token=`/`password=`/`--api-key` 的值、URL 里的 `user:pass@`，以及超长高熵串。 |
 | **多 bot 同机** | 一份配置里写多个 QQ bot（`qqbots: [...]`，详见 [accounts.md](./accounts.md)），同一台机器上每个 pi 进程按配置顺序接入第一个未上线的 bot；全部在线则待命、每 5 秒重扫，有人退出就接管。别人只是 `/reload` 临时释放的 bot 不会被抢（留 20 秒预约窗口）。接入/接管时会告知当前 bot 名称与工作目录。 |
 | **图片与文件** | QQ 里发来的附件会先下载到临时文件，再以标记行交给 pi——图片是 `图片路径 <path>`，其余按类型是 `语音路径` / `视频路径` / `文档路径` / `压缩包路径` / `文件路径`；QQ 侧收到一条回执（数量、类型、路径）。pi 的 `read` 工具能直接看图片，`bash` 能处理文件。 |
-| **把本机文件发到 QQ** | 让 agent 把机器上的文件发给你（「把 D:\docs\报告.pdf 发给我」）或发 `/sendfile <路径>`；机器人按 5MB 分片上传（QQ 富媒体），图片(png/jpg) / 视频(mp4) / 语音(silk) 直接展示，其余变成可下载的文件卡片。**外发必须先在 QQ 里审批。** |
+| **把本机文件发到 QQ** | 让 agent 把机器上的文件发给你（「把 D:\docs\报告.pdf 发给我」）或发 `/sendfile <路径>`；机器人按 5MB 分片上传（QQ 富媒体），图片(png/jpg) / 视频(mp4) / 语音(silk) 直接展示，其余变成可下载的文件卡片。外发是否审批由 `files.forceApproval` 决定（默认不强制，见下文）。 |
 | **内置指令** | `/status`、`/queue`、`/progress`、`/reset`、`/cancel`、`/sendfile`、`/update`、`/help`。 |
 | **`!` / `!!` 只回执、不执行** | 这两个 shell 快捷前缀只在 pi 的 TUI / RPC 前端生效，扩展 API 没有等价能力，所以 QQ 侧只回一条说明，既不执行、也不把 `!ls` 当聊天丢给模型。要跑命令直接用中文说需求，agent 会调 `bash` 工具并在执行前向你申请审批。 |
 
@@ -104,6 +104,7 @@ pi install ./pi-qqbot
 | `attachments.maxFiles` | `200` | 目录内最多保留多少个文件（超出删最旧） |
 | `files.enabled` | `true` | 是否允许把本机文件发到 QQ（工具与 `/sendfile` 共用）；`false` 则拒绕 |
 | `files.maxBytes` | `31457280` | 发送单个文件的上限（30MB；QQ 硬限 200MB） |
+| `files.forceApproval` | `false` | 外发硬性门禁：`true` = `qq_send_file` 每次单独确认，不吃「以后都同意」与会话内记忆；`false` = 普通审批规则（仅在 `approve.tools` 里列出时审批，此时自动同意 / 记忆照常生效） |
 | `remote.notice` | `true` | 每会话第一条消息交给 pi 前注入一次「对话来自远程用户」的说明（QQ 侧不可见，压缩后重新注入） |
 | `remote.guidelines` | `true` | 每次来自 QQ 的 run 额外往系统提示里加三条短规则（远程用户、锁屏→离屏渲染、需要人工就直说） |
 | `remote.extra` | `""` | 追加到内置提醒末尾的自定义补充 |
@@ -178,9 +179,14 @@ pi install ./pi-qqbot
 | 自然语言 | 「把 D:\docs\报告.pdf 发给我」——agent 会调 `qq_send_file` 工具 |
 | 斜杠命令 | `/sendfile D:\docs\报告.pdf`（路径带空格就加引号；不开 run，直接执行） |
 
-**审批是硬性的，而且每次都问**：`qq_send_file` 无论 `approve.tools` 怎么配都强制走审批，并且**不吃**会话级
-「以后都同意」、也不吃「同意后记住」，因为外发文件等于数据出境，每个文件单独确认。提示里会写明：
-`[审批 #1] 发送文件到 QQ: D:\…` + 「需单独确认」。
+**外发审批由 `files.forceApproval` 决定**（默认 `false`，每次发送时读取）：
+
+- `true` — 硬性门禁：`qq_send_file` 无论 `approve.tools` 怎么配都强制走审批，并且**不吃**会话级
+  「以后都同意」、也不吃「同意后记住」，因为外发文件等于数据出境，每个文件单独确认。提示里会写明：
+  `[审批 #1] 发送文件到 QQ: D:\…` + 「需单独确认」。
+- `false`（默认）— 普通审批规则：只有 `qq_send_file` 出现在 `approve.tools`（或带 `destructiveHint`
+  注解）时才审批，此时「以后都同意」与会话内记忆照常生效；默认配置下 agent 发文件不再询问。
+- QQ 里直接发的 `/sendfile` 从不审批——路径是你亲手敲的。
 
 发送形态（QQ 富媒体分片上传）：
 

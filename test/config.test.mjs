@@ -113,6 +113,23 @@ test("v2 逐键覆盖：账号写了 queue.ack 不会弄丢全局 queue.max", ()
 	assert.equal(b.progress.intervalMs, 12000);
 });
 
+test("files.forceApproval：默认 false，全局与账号逐键覆盖", () => {
+	clearEnv();
+	write({
+		files: { forceApproval: true },
+		qqbots: [
+			{ name: "a", appId: "1", appSecret: "x", files: { forceApproval: false } },
+			{ name: "b", appId: "2", appSecret: "y" },
+		],
+	});
+	const { accounts } = mod.loadAccounts();
+	const a = accounts[0].config;
+	const b = accounts[1].config;
+	assert.equal(a.files.forceApproval, false, "账号覆盖生效");
+	assert.equal(a.files.enabled, true, "同节其他键继承默认");
+	assert.equal(b.files.forceApproval, true, "全局默认生效");
+});
+
 test("remote：全局默认 + 账号逐键覆盖", () => {
 	clearEnv();
 	write({

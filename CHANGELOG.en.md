@@ -5,6 +5,31 @@ and versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
 > Chinese changelog: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)
 
+## [2.7.0] - 2026-11-07
+
+### Changed
+
+- **Outbound-file approval is now configurable**: new `files.forceApproval` (default `false`, per-account
+  overridable). `true` keeps the old hard gate — every agent-initiated `qq_send_file` is confirmed on its own,
+  ignoring the session-wide 「以后都同意」 and remembered decisions, with the strict 「需单独确认」 prompt.
+  `false` (the new default) routes file sends through the normal approval rules: gated only when `qq_send_file`
+  is listed in `approve.tools` (or annotated `destructiveHint`), and then auto-allow / remember apply as with
+  any other tool. `/sendfile` typed directly in QQ is still never gated.
+- `/help` and the `qq_send_file` tool description no longer claim approval is unconditional.
+
+### Compatibility
+
+- **Behavior change on upgrade**: with the stock config, agent-initiated file sends no longer ask in QQ.
+  To keep approval with less friction, add `"qq_send_file"` to `approve.tools`; to keep the strict
+  every-time gate, set `files.forceApproval: true`.
+
+### Tests
+
+- `test/queue.test.mjs`: the forced-approval case now runs with `files.forceApproval: true`; a new case covers
+  the default (no `files` key at all → silent pass; listed in `approve.tools` → asked once, decision remembered,
+  later sends pass without asking).
+- `test/config.test.mjs`: new case for the `files.forceApproval` default / global / per-account override.
+
 ## [2.6.2] - 2026-11-01
 
 ### Fixed

@@ -94,8 +94,6 @@ import {
 
 /** 发送本机文件的工具名 */
 const QQ_SEND_FILE_TOOL = "qq_send_file";
-/** 外发文件必须审批：不受配置 approve.tools 影响，也不吃「以后都同意」/会话内记忆 */
-const FORCE_APPROVAL_TOOLS = new Set<string>([QQ_SEND_FILE_TOOL]);
 
 interface State {
   cfg: QQBotConfig | null;
@@ -409,15 +407,15 @@ export default function (
     const toolName: string = ev.toolName ?? "tool";
     const cfg = state.cfg;
 
-    // 判断是否需要审批：配置的 tools 列表 + destructiveHint 兑底 + 强制审批工具（外发文件）
+    // 判断是否需要审批：配置的 tools 列表 + destructiveHint 兜底 + 外发文件（files.forceApproval 开启时）
     const allTools = (pi.getAllTools() ?? []) as any[];
     const toolMeta = allTools.find((t) => t.name === toolName);
     const destructive = toolMeta?.annotations?.destructiveHint === true;
-    const forced = FORCE_APPROVAL_TOOLS.has(toolName);
+    const forced = toolName === QQ_SEND_FILE_TOOL && filesConfig(cfg).forceApproval;
     const needsApproval = forced || cfg.approve.tools.includes(toolName) || destructive;
     if (!needsApproval) return; // 放行
 
-    // 强制审批的工具（发送文件）每次都问：不吃「以后都同意」，也不吃会话内记住的决策
+    // 强制审批（files.forceApproval=true 的外发文件）每次都问：不吃「以后都同意」，也不吃会话内记住的决策
     if (!forced) {
       // 会话级自动同意（用户回复过「以后都同意」）：本会话内直接放行，不落盘、不跨会话
       if (state.approver.autoAllowed) {
@@ -762,7 +760,7 @@ export default function (
   });
 
   // ---- 工具：把本机文件发到 QQ ----
-  // 外发文件属于数据出境，必须在 QQ 里审批（见 FORCE_APPROVAL_TOOLS）。
+  // 外发是否强制审批由 files.forceApproval 决定（默认 false，按普通审批规则走 approve.tools）。
   pi.registerTool(
     defineTool({
       name: QQ_SEND_FILE_TOOL,
@@ -770,7 +768,8 @@ export default function (
       description:
         "把本机上已有的文件发送到当前 QQ 对话（对方收到可下载的文件卡片/图片/视频/语音）。" +
         "只在用户明确要求把某个文件发给他时使用；path 必须是本机绝对路径。" +
-        "发送前会先在 QQ 里自动申请审批，用户同意后才会真正上传。",
+        "是否需要先在 QQ 里审批由配置决定（files.forceApproval=true 时每次单独确认；" +
+        "否则按普通审批规则，可能在配置了 approve.tools 时询问），同意后才会真正上传。",
       parameters: Type.Object({
         path: Type.String({ description: "本机文件的绝对路径，例如 D:\\docs\\report.pdf" }),
         name: Type.Optional(
@@ -801,11 +800,12 @@ function isCancelIntent(text: string): boolean {
 }
 
 /** files 配置兜底：老配置 / 测试里可能没这个键 */
-function filesConfig(cfg: QQBotConfig): { enabled: boolean; maxBytes: number } {
+function filesConfig(cfg: QQBotConfig): { enabled: boolean; maxBytes: number; forceApproval: boolean } {
   const raw = (cfg as any)?.files;
   return {
     enabled: raw?.enabled ?? true,
     maxBytes: Number(raw?.maxBytes ?? DEFAULT_SEND_MAX_BYTES),
+    forceApproval: raw?.forceApproval === true,
   };
 }
 
@@ -1501,7 +1501,7 @@ export async function handleMessage(
           "/queue — 查看队列；/queue clear 清空；/queue drop <编号> 删一条",
           "/reset — 清空回复缓冲、审批记忆与自动同意（不换会话；换会话发 /new）",
           "/cancel（或「取消」「停止」「停」）— 中断正在运行的任务并清空队列",
-          "/sendfile <路径> — 把本机文件发到你的 QQ（png/jpg/mp4/silk 直显，其余为文件卡片；外发需审批）",
+          "/sendfile <路径> — 把本机文件发到你的 QQ（png/jpg/mp4/silk 直显，其余为文件卡片；agent 外发的审批按 files.forceApproval 配置）",
           "只关进度推送：/progress off（或「别汇报了」「闭嘴」）；「停」是中断任务，不是静音",
           "/help — 帮助",
           "不支持 ! / !! 命令：那是主机 pi 的 shell 快捷方式，QQ 侧只回执不执行；要跑命令直接用中文说需求。",

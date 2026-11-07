@@ -503,8 +503,8 @@ test("附件下载失败：正文照发，并在文本与回执里标注失败",
   assert.ok(env.replies().some((t) => /附件下载失败：a\.png/.test(t)), env.replies().join(" | "));
 });
 
-test("发送文件每次都要审批：不吃「以后都同意」和会话内记忆", async () => {
-  const env = setup();
+test("files.forceApproval=true：发送文件每次都审批，不吃「以后都同意」和会话内记忆", async () => {
+  const env = setup({ files: { forceApproval: true } });
   const { state } = env;
   await env.say("长任务");
 
@@ -554,6 +554,46 @@ test("发送文件每次都要审批：不吃「以后都同意」和会话内�
   await env.say("拒绝");
   assert.deepEqual(await secondSend, { block: true, reason: "QQ 用户拒绝了 发送文件到 QQ: D:\\b.pdf" });
   assert.equal(state.approver.isRemembered("qq_send_file"), undefined, "拒绝也不写记忆");
+});
+
+test("files.forceApproval=false（默认）：外发按普通审批规则", async () => {
+  // cfg 里连 files 键都没有，顺带覆盖 filesConfig 的兜底路径
+  const env = setup();
+  const { state } = env;
+  await env.say("长任务");
+
+  // bash 走一次审批并回「以后都同意」→ 会话级自动同意
+  const bashCall = env.pi.call("tool_call", { toolName: "bash", input: { command: "echo hi" } }, env.ctx);
+  await flush();
+  assert.equal(state.approver.pendingCount, 1);
+  await env.say("以后都同意");
+  assert.equal(await bashCall, undefined);
+  assert.equal(state.approver.autoAllowed, true);
+
+  // 不在 approve.tools 里：qq_send_file 直接放行，不产生审批
+  assert.equal(
+    await env.pi.call("tool_call", { toolName: "qq_send_file", input: { path: "D:\\a.pdf" } }, env.ctx),
+    undefined,
+  );
+  assert.equal(state.approver.pendingCount, 0, "默认不再强制审批外发文件");
+
+  // 加进 approve.tools 后按普通规则问，且「以后都同意」直接放行、决策写入记忆
+  const env2 = setup({ approve: { tools: ["bash", "qq_send_file"], remember: true } });
+  const state2 = env2.state;
+  await env2.say("长任务");
+  const send = env2.pi.call("tool_call", { toolName: "qq_send_file", input: { path: "D:\\c.pdf" } }, env2.ctx);
+  await flush();
+  assert.equal(state2.approver.pendingCount, 1);
+  await env2.say("同意");
+  assert.equal(await send, undefined, "批准后放行");
+  assert.equal(state2.approver.isRemembered("qq_send_file"), "allow", "普通规则下写入会话内记忆");
+
+  // 记住之后同类不再问
+  assert.equal(
+    await env2.pi.call("tool_call", { toolName: "qq_send_file", input: { path: "D:\\d.pdf" } }, env2.ctx),
+    undefined,
+  );
+  assert.equal(state2.approver.pendingCount, 0, "已记住放行，不再询问");
 });
 
 // ---------------------------------------------------------------------------

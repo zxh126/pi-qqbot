@@ -25,7 +25,7 @@ Bridge the **[Pi](https://pi.dev) coding agent** into QQ private (C2C) chats: se
 | **Self-update from QQ** | Send `/update` (or 「更新自己」) and the bot checks npm, runs **`pi update npm:@zxh126/pi-qqbot`**, verifies the on-disk version really changed, then reloads itself through `/qq reload` — no host restart. Off by default (`commands.allowUpdate`). |
 | **Multi-bot on one machine** | Put several QQ bots in one config (`qqbots: [...]`, see [docs/accounts.md](./docs/accounts.md)). Each pi process, in config order, claims the first bot that is not online yet and then verifies its credentials (a wrong secret releases the lock instead of squatting the slot); a process that finds every bot taken stays idle and rescans every 5 s, taking over as soon as one goes offline. A bot whose owner is merely reloading is never snatched (a 20 s reservation is left behind). The bot name is logged, shown in `/status` and prepended to the first QQ reply; taking over from another process also tells you the new working directory. |
 | **Images & files** | Anything you attach in QQ is downloaded to a temp file and handed to pi as a marked line — `图片路径 <path>` for images, `语音路径` / `视频路径` / `文档路径` / `压缩包路径` / `文件路径` for the rest — and QQ gets a receipt with the counts and paths. pi's `read` tool can open the image, `bash` can process the file. |
-| **Send files to your QQ** | Ask the agent to send a file from the machine (`把 D:\docs\report.pdf 发给我`) or run `/sendfile <path>`; the bot uploads it in 5 MB chunks (QQ rich media) and sends it as an image / video / voice / file card. Images (png/jpg), videos (mp4) and voice (silk) render natively; everything else arrives as a downloadable file card. **Always approved in QQ first.** |
+| **Send files to your QQ** | Ask the agent to send a file from the machine (`把 D:\docs\report.pdf 发给我`) or run `/sendfile <path>`; the bot uploads it in 5 MB chunks (QQ rich media) and sends it as an image / video / voice / file card. Images (png/jpg), videos (mp4) and voice (silk) render natively; everything else arrives as a downloadable file card. Approval behavior follows `files.forceApproval` (off by default — see below). |
 | **Built-in commands** | `/status`, `/queue`, `/progress` (+ `/progress off` / `on`), `/reset`, `/cancel`, `/sendfile`, `/update`, `/help`. |
 | **`!` / `!!` are answered, not executed** | pi's shell shortcuts only exist inside its TUI / RPC front end, and the extension API exposes no equivalent — so the bot replies with an explanation instead of forwarding `!ls` to the model. Ask in plain language and the agent runs it through the `bash` tool, with a QQ approval first. |
 
@@ -107,6 +107,7 @@ Then create `~/.pi/agent/pi-qqbot.json`:
 | `attachments.maxFiles` | `200` | Keep at most this many files in the directory (oldest are deleted) |
 | `files.enabled` | `true` | Allow sending local files to QQ (both the tool and `/sendfile`); `false` refuses |
 | `files.maxBytes` | `31457280` | Per-file limit for sending (30 MB; QQ hard limit is 200 MB) |
+| `files.forceApproval` | `false` | Hard-gate agent-initiated file sends: `true` = every `qq_send_file` is confirmed on its own, ignoring 「以后都同意」 and remembered decisions; `false` = normal approval rules (only gated when listed in `approve.tools`, then auto-allow / remember apply) |
 | `remote.notice` | `true` | Inject a one-time "this is a remote QQ user" note before the first message handed to pi in a session (QQ-side invisible; re-injected after compaction) |
 | `remote.guidelines` | `true` | Also append three short rules to the system prompt of every run started from QQ (remote user, locked screen → off-screen rendering, ask instead of waiting) |
 | `remote.extra` | `""` | Extra text appended to the end of the built-in notice |
@@ -187,10 +188,16 @@ Two ways to push a file from the machine to your chat:
 | Natural language | `把 D:\docs\报告.pdf 发给我` — the agent calls the `qq_send_file` tool with the path |
 | Slash command | `/sendfile D:\docs\报告.pdf` (also `/sendfile "D:\my files\a.zip"`; no agent run needed) |
 
-**Approval is mandatory on every send**: `qq_send_file` is force-gated no matter what `approve.tools` says, and it
-ignores both the session-wide 「以后都同意」 and remembered decisions — sending a file is data leaving the machine, so
-each upload is confirmed on its own. The prompt says so explicitly:
-`[审批 #1] 发送文件到 QQ: D:\docs\a.pdf` + 「需单独确认」.
+**Approval depends on `files.forceApproval`** (default `false`, read per send):
+
+- `true` — hard gate: `qq_send_file` is approved no matter what `approve.tools` says, and it ignores both
+  the session-wide 「以后都同意」 and remembered decisions — each upload is confirmed on its own
+  (sending a file is data leaving the machine). The prompt says so explicitly:
+  `[审批 #1] 发送文件到 QQ: D:\docs\a.pdf` + 「需单独确认」.
+- `false` (default) — normal approval rules: agent-initiated sends are only gated when `qq_send_file` is
+  listed in `approve.tools` (or annotated `destructiveHint`); auto-allow and remembered decisions then apply
+  as with any other tool. With the stock config, file sends go out without asking.
+- `/sendfile` typed directly in QQ is never gated — you typed the path yourself.
 
 How it is delivered (QQ rich media, chunked upload):
 

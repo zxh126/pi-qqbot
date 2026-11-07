@@ -5,6 +5,28 @@
 
 > 英文版 changelog：[CHANGELOG.en.md](CHANGELOG.en.md)
 
+## [2.7.0] - 2026-11-07
+
+### Changed
+
+- **外发文件审批改为可配置**：新增 `files.forceApproval`（默认 `false`，可按 bot 逐账号覆盖）。`true` 保持旧的
+  硬性门禁——agent 发起的 `qq_send_file` 每次单独确认，不吃会话级「以后都同意」与记住的决策，文案仍是
+  「需单独确认」；`false`（新默认）按普通审批规则走：只有 `qq_send_file` 出现在 `approve.tools`（或带
+  `destructiveHint` 注解）时才审批，此时自动同意 / 会话内记忆与其他工具一样生效。QQ 里直接发的
+  `/sendfile` 仍然从不审批。
+- `/help` 与 `qq_send_file` 工具描述不再声称审批是无条件的。
+
+### Compatibility
+
+- **升级即行为变化**：默认配置下 agent 发文件不再在 QQ 里询问。想保留审批但减少打扰：把 `"qq_send_file"`
+  加进 `approve.tools`；想完全保留旧的每次必问：配置 `files.forceApproval: true`。
+
+### Tests
+
+- `test/queue.test.mjs`：强制审批用例改为显式 `files.forceApproval: true`；新增默认行为用例
+  （配置里连 `files` 键都没有 → 静默放行；加进 `approve.tools` → 问一次、决策写入记忆，之后不再问）。
+- `test/config.test.mjs`：新增 `files.forceApproval` 默认值 / 全局 / 账号逐键覆盖用例。
+
 ## [2.6.2] - 2026-11-01
 
 ### Fixed
