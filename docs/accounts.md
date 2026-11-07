@@ -34,7 +34,7 @@ bot 接入，抢不到的进程待命并每 5 秒重扫。进程退出（或崩�
 ```
 
 等价于只有一个名叫 `default` 的 bot，行为与 1.x 完全一致。凭据也仍可来自
-`QQ_BOT_APPID` / `QQ_BOT_APPSECRET` 环境变量（只用于单 bot 场景）。
+`PI_QQBOT_APPID` / `PI_QQBOT_APPSECRET` 环境变量（只用于单 bot 场景；`QQ_BOT_*` 为 2.8 起的弃用别名）。
 
 ## 实例身份
 

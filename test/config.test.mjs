@@ -31,6 +31,8 @@ const write = (value) => {
 };
 
 const clearEnv = () => {
+	delete process.env.PI_QQBOT_APPID;
+	delete process.env.PI_QQBOT_APPSECRET;
 	delete process.env.QQ_BOT_APPID;
 	delete process.env.QQ_BOT_APPSECRET;
 	delete process.env.PI_QQBOT_ACCOUNT;
@@ -68,12 +70,31 @@ test("v1 单 bot 格式 → 一个 default 账号，行为与 1.x 一致", () =>
 test("v1 格式仅靠环境变量也能起来（且 env 覆盖文件）", () => {
 	clearEnv();
 	write({ appId: "file-id", appSecret: "file-secret" });
-	process.env.QQ_BOT_APPID = "env-id";
-	process.env.QQ_BOT_APPSECRET = "env-secret";
+	process.env.PI_QQBOT_APPID = "env-id";
+	process.env.PI_QQBOT_APPSECRET = "env-secret";
 	const { accounts } = mod.loadAccounts();
 	assert.equal(accounts.length, 1);
 	assert.equal(accounts[0].appId, "env-id");
 	assert.equal(accounts[0].config.appSecret, "env-secret");
+	clearEnv();
+});
+
+test("旧名 QQ_BOT_APPID/SECRET 作为弃用别名仍可用，但 PI_QQBOT_ 优先", () => {
+	clearEnv();
+	write(null);
+	process.env.QQ_BOT_APPID = "legacy-id";
+	process.env.QQ_BOT_APPSECRET = "legacy-secret";
+	let { accounts } = mod.loadAccounts();
+	assert.equal(accounts.length, 1, "旧名不应直接断掉");
+	assert.equal(accounts[0].appId, "legacy-id");
+	assert.equal(accounts[0].config.appSecret, "legacy-secret");
+
+	// 两个都设：自带前缀的赢（避免「设了新名却没生效」的困惑）
+	process.env.PI_QQBOT_APPID = "new-id";
+	process.env.PI_QQBOT_APPSECRET = "new-secret";
+	({ accounts } = mod.loadAccounts());
+	assert.equal(accounts[0].appId, "new-id");
+	assert.equal(accounts[0].config.appSecret, "new-secret");
 	clearEnv();
 });
 

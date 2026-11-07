@@ -209,14 +209,15 @@ export function resolveConfig(
  *
  * 支持两种格式：
  * - v2 多 bot：`{ "qqbots": [ { "name": "work", "appId": … }, … ], "queue": {…}, … }`
- * - v1 单 bot：`{ "appId": …, "appSecret": …, … }`（或全部来自 `QQ_BOT_APPID/SECRET`），
+ * - v1 单 bot：`{ "appId": …, "appSecret": …, … }`（或全部来自 `PI_QQBOT_APPID/SECRET`），
  *   等价于只有一个名叫 `default` 的账号，行为与 1.x 完全一致。
  */
 export function loadAccounts(): LoadAccountsResult {
   const file = readFile();
   const errors: string[] = [];
-  const envAppId = process.env.QQ_BOT_APPID;
-  const envAppSecret = process.env.QQ_BOT_APPSECRET;
+  // 自带 PI_ 前缀；QQ_BOT_APPID/SECRET 是 2.7.0 及以前的旧名字，作为弃用别名保留（只在本变量未设时生效）
+  const envAppId = process.env.PI_QQBOT_APPID ?? process.env.QQ_BOT_APPID;
+  const envAppSecret = process.env.PI_QQBOT_APPSECRET ?? process.env.QQ_BOT_APPSECRET;
 
   let entries: QQBotsEntry[];
   if (Array.isArray(file.qqbots)) {

@@ -109,7 +109,9 @@ pi install ./pi-qqbot
 | `remote.guidelines` | `true` | 每次来自 QQ 的 run 额外往系统提示里加三条短规则（远程用户、锁屏→离屏渲染、需要人工就直说） |
 | `remote.extra` | `""` | 追加到内置提醒末尾的自定义补充 |
 
-也可用环境变量 `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` 代替文件里的凭据（仅单 bot 场景）。
+也可用环境变量 `PI_QQBOT_APPID` / `PI_QQBOT_APPSECRET` 代替文件里的凭据（仅单 bot 场景）。
+2.8 之前的 `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` 仍作弃用别名可用（两个都设时以 `PI_` 前缀的为准）；
+pi-qqbot 自己的变量统一用 `PI_QQBOT_*` 名字空间，避免吃到别的 QQ 桥接工具的环境变量。
 
 ### 多个 bot（2.0）
 

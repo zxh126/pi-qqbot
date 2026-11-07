@@ -112,7 +112,9 @@ Then create `~/.pi/agent/pi-qqbot.json`:
 | `remote.guidelines` | `true` | Also append three short rules to the system prompt of every run started from QQ (remote user, locked screen → off-screen rendering, ask instead of waiting) |
 | `remote.extra` | `""` | Extra text appended to the end of the built-in notice |
 
-Credentials can also come from the `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` environment variables (single-bot setup only).
+Credentials can also come from the `PI_QQBOT_APPID` / `PI_QQBOT_APPSECRET` environment variables (single-bot setup only).
+The pre-2.8 names `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` still work as deprecated aliases (the `PI_`-prefixed ones win when both are set);
+pi-qqbot's own variable namespace is `PI_QQBOT_*` so it can never pick up a variable meant for another QQ bot bridge.
 
 ### Several bots (2.0)
 

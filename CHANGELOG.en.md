@@ -5,6 +5,27 @@ and versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
 > Chinese changelog: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)
 
+## [2.8.0] - 2026-11-07
+
+### Changed
+
+- **Credential env vars now use the plugin's own `PI_QQBOT_` prefix**: `QQ_BOT_APPID` / `QQ_BOT_APPSECRET` →
+  `PI_QQBOT_APPID` / `PI_QQBOT_APPSECRET` (the other own variables, `PI_QQBOT_ACCOUNT` and
+  `PI_QQBOT_PROGRESS_MS`, already used that prefix). No variable name is shared with another QQ bridge any
+  more, so setting one environment value can no longer feed two tools at once. `QQ_BOT_*` stays as a
+  **deprecated alias** (only consulted when the matching `PI_QQBOT_*` is unset) and will be removed in a
+  later major version.
+
+### Compatibility
+
+- Upgrading needs no change: scripts that only set `QQ_BOT_APPID/SECRET` keep working. When both forms are
+  set the `PI_QQBOT_*` one wins, so delete the old names to prove the new ones really apply.
+
+### Tests
+
+- `test/config.test.mjs`: `clearEnv()` now clears all four names; new case "legacy alias works and
+  `PI_QQBOT_*` wins"; the existing "v1 via env only" case reads the new names. 12/12 pass.
+
 ## [2.7.0] - 2026-11-07
 
 ### Changed

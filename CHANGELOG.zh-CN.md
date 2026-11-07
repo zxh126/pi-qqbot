@@ -5,6 +5,25 @@
 
 > 英文版 changelog：[CHANGELOG.en.md](CHANGELOG.en.md)
 
+## [2.8.0] - 2026-11-07
+
+### Changed
+
+- **凭据环境变量改用自带前缀 `PI_QQBOT_`**：`QQ_BOT_APPID` / `QQ_BOT_APPSECRET` →
+  `PI_QQBOT_APPID` / `PI_QQBOT_APPSECRET`（其余自带变量 `PI_QQBOT_ACCOUNT`、`PI_QQBOT_PROGRESS_MS`
+  本来就是这个前缀）。同名变量不再被两个 QQ 桥接工具共用，避免「一个环境里设一次、两个工具都吃到」。
+  `QQ_BOT_*` 作**弃用别名**保留（仅在对应 `PI_QQBOT_*` 未设时生效），后续大版本移除。
+
+### Compatibility
+
+- 无需改动即可升级：只设了 `QQ_BOT_APPID/SECRET` 的脚本仍能工作。两个都设时以 `PI_QQBOT_*` 为准，
+  所以想确认「新名真的生效」就直接把旧名删掉。
+
+### Tests
+
+- `test/config.test.mjs`：`clearEnv()` 覆盖新旧四个变量；新增用例「旧名可用 + `PI_QQBOT_*` 优先」；
+  原有「v1 仅靠环境变量」用例改读新名。12/12 通过。
+
 ## [2.7.0] - 2026-11-07
 
 ### Changed
