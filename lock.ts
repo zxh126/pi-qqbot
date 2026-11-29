@@ -215,14 +215,28 @@ export async function claimAny(
 export function startClaimRetry(
   getCandidates: () => ClaimCandidate[],
   onClaim: (claim: Claim) => void,
-  options: { preferredAppId?: string | null; intervalMs?: number; maxAttempts?: number } = {},
+  options: {
+    preferredAppId?: string | null;
+    intervalMs?: number;
+    maxAttempts?: number;
+    /** 仅单测用：注入抢锁实现 */
+    claimOnce?: typeof claimAny;
+  } = {},
 ): () => void {
   let attempts = 0;
   let stopped = false;
+  const claimOnce = options.claimOnce ?? claimAny;
   const timer = setInterval(async () => {
     if (stopped) return;
     attempts += 1;
-    const result = await claimAny(getCandidates(), { preferredAppId: options.preferredAppId });
+    const result = await claimOnce(getCandidates(), { preferredAppId: options.preferredAppId });
+    // await 期间可能已经 stop()（session_shutdown / 会话替换 / 进程退出）：此时绝不能
+    // 再 onClaim 开网关，否则死实例会顶替新实例接管 QQ，之后拿旧 pi 派发消息直接抛
+    // "This extension ctx is stale after session replacement or reload"。抢到的锁得还回去。
+    if (stopped) {
+      await result.claim?.release().catch(() => {});
+      return;
+    }
     if (result.claim) {
       clearInterval(timer);
       onClaim(result.claim);

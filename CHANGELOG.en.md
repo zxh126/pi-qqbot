@@ -5,6 +5,37 @@ and versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
 > Chinese changelog: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)
 
+## [2.8.1] - 2026-11-29
+
+### Fixed
+
+- **A replaced extension instance kept serving QQ, so every message failed with
+  `This extension ctx is stale`.** When `/qq new` and `/reload` (or the TUI equivalents) happen back to back,
+  the pi process ends up with two extension instances; the one pi already invalidated (its
+  `pi.sendUserMessage()` throws `This extension ctx is stale after session replacement or reload` on every
+  call) could still win the lock and hold the QQ gateway. Symptom: QQ answers `收到，正在处理`, retries three
+  times, then `这条消息执行失败：This extension ctx is stale …` — only a pi restart recovered.
+  Fixed in three places:
+  - `session_shutdown` marks the instance `closed` as its first action (before `clearInterval` /
+    `gateway.stop()`), and every async entry point checks it: the standby rescan, the claim callback, the
+    queue drain, the dispatch-retry timer, the cancel watchdog, the progress timer, and the gateway
+    `message` / `interaction` callbacks. A dead instance no longer claims the lock, opens a gateway, or
+    dispatches into its stale `pi`.
+  - `startClaimRetry`'s `setInterval` callback is async and `stop()` only set a flag, so a tick already inside
+    `await claimAny()` still called `onClaim`. It now re-checks the flag after the await and releases the lock
+    it just won.
+  - A stale dispatch is **terminal**: no 3× retry and no repeated `开始执行队列` receipts, just one
+    "this message never reached pi, please resend" reply.
+
+### Tests
+
+- New `test/dispatch-stale.test.mjs` (6 cases): stale detection, stale = no retry + single reply,
+  `session_shutdown` sets the flag / drops the queue / stops the gateway, a closed instance neither sends nor
+  replies, an in-flight dispatch-retry timer is blocked, and `session_start` reopens the instance.
+- `test/lock.test.mjs` (9 cases, +1): an injected `claimOnce` proves "stopped during the claim await → no
+  `onClaim`, lock released".
+- Full `npm test` green across all 23 files.
+
 ## [2.8.0] - 2026-11-07
 
 ### Changed

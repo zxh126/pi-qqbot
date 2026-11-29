@@ -304,6 +304,11 @@ custom entry 类型名，以及它写在 `~/.pi/agent/` 下的两个配置文件
   （以及 `tree` / `fork` / `resume` 的编号选择）会让旧 `ExtensionCommandContext` 立刻失效，之后**读任何
   属性** pi 都会抛 `This extension ctx is stale after session replacement or reload`。这些情况下模型缓存同步
   直接跳过（`REPLACES_RUNTIME` + 防御式读取），不再多报一条错误。
+- **已销毁的实例不会再开口。**`session_shutdown` 一进来就把实例标成 closed，所有异步入口先看这个标记：
+  待命重扫、抢锁回调、队列出队、派发重试定时器、取消看门狗、进度推送定时器，以及网关的
+  `message` / `interaction` 回调。会话被替换后 pi 会 invalidate 旧实例的 `pi`，这些异步回调若不管它们，
+  就会拿旧 `pi` 去抢锁、开网关、送消息——线上的表现就是先回一句「收到，正在处理」，重试三次后回
+  「这条消息执行失败：This extension ctx is stale …」。
 
 ### 忙碌时的队列
 
@@ -485,6 +490,8 @@ QQ 网关对同一 bot 只保留一个活跃连接。插件用 `proper-lockfile`
 - 其余进程待命，每 5 秒重扫，**列表里任何一个空闲的 bot** 都能抢；
 - 宿主退出或崩溃（30 秒心跳超时）后，待命进程自动接管；
 - 只是重建会话（`/reload`、`/new`、`/fork`、`/resume`）的宿主会在锁旁留 20 秒预约，别人不会趁空抢走；
+- 已经**销毁**的实例（被 pi 换掉的旧实例）会把自己手上的锁还回去，也不会再装新的重扫定时器：
+  5 秒重扫在抢锁 `await` **回来之后**重查停止标记，抢到也立刻放掉——死实例不能把 bot 从新实例手上抢走；
 - 上一位持有者的 pid 与工作目录记在 `~/.pi/agent/pi-qqbot-<appId>.owner.json`，用来提示「换进程接管」以及新实例的工作目录。
 
 ## 前置条件

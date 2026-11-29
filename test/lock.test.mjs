@@ -228,6 +228,45 @@ test("preferredAppId 优先：列表里靠后的 bot 也能被自己拿回", asy
 	await claim.claim.release();
 });
 
+test("startClaimRetry：await 抢锁期间被 stop（会话替换/退出）→ 不 onClaim，把锁还回去", async () => {
+	let releaseCalled = 0;
+	let claimed = null;
+	let startTick;
+	const ticked = new Promise((resolve) => (startTick = resolve));
+	const stop = lockModule.startClaimRetry(
+		() => [{ name: "mine", appId: "900051" }],
+		(claim) => {
+			claimed = claim;
+		},
+		{
+			intervalMs: 5,
+			// 模拟真抢锁：await 里等一拍，让 stop() 插进来
+			claimOnce: async () => {
+				startTick();
+				await new Promise((r) => setTimeout(r, 30));
+				return {
+					claim: {
+						name: "mine",
+						appId: "900051",
+						release: async () => {
+							releaseCalled += 1;
+						},
+						previous: null,
+						takeover: false,
+						reclaimed: false,
+					},
+					skipped: [],
+				};
+			},
+		},
+	);
+	await ticked;
+	stop();
+	await new Promise((r) => setTimeout(r, 60));
+	assert.equal(claimed, null, "stop 之后不许再 onClaim（否则死实例会拿旧 pi 接管 QQ）");
+	assert.equal(releaseCalled, 1, "抢到的锁必须还回去，不能白占");
+});
+
 // ---------------------------------------------------------------------------
 
 let failed = 0;

@@ -97,6 +97,15 @@ const QQ_SEND_FILE_TOOL = "qq_send_file";
 
 interface State {
   cfg: QQBotConfig | null;
+  /**
+   * 本实例已被 `session_shutdown` 销毁（/reload、/new、fork、resume…）。
+   *
+   * pi 在会话替换后会 invalidate 本实例的 `pi`/`ctx`（之后任何调用都抛
+   * "This extension ctx is stale after session replacement or reload"），而网关、
+   * 队列、待命重扫、重试定时器都可能跨过替换边界继续跑。所以每个异步入口都先看这个
+   * 标记：死实例不许再抢锁、不许再开网关、不许拿旧 pi 派发消息。
+   */
+  closed: boolean;
   /** 本进程当前服务的 QQ bot（自动抢占的结果）；未接入则为 null */
   account: { name: string; appId: string } | null;
   /** 本进程的候选 bot（按配置顺序），待命时用它重扫 */
@@ -170,6 +179,7 @@ interface State {
 export function createInitialState(): State {
   return {
     cfg: null,
+    closed: false,
     api: null,
     approver: new Approver(APPROVAL_TIMEOUT_MS),
     gateway: null,
@@ -466,6 +476,9 @@ export default function (
 
   // ---- 事件：session_start 选/抢 qqbot + 启动网关 ----
   pi.on("session_start", async (event, ctx) => {
+    // 能收到 session_start 就说明本实例是「当前这个」：pi 换会话时会给新实例，
+    // 死实例的处理器已经注销。这里復位是为了防「宿主复用同一实例」的实现把它卡在 closed。
+    state.closed = false;
     // 只读地存一份上下文：注册新 endpoint 时要拿 modelRegistry 借内置目录的模型元数据
     state.registryCtx = ctx ?? state.registryCtx;
     const { accounts, errors } = loadAccounts();
@@ -587,8 +600,13 @@ export default function (
         intents: INTENT_GROUP_AND_C2C | INTENT_INTERACTION,
         connected: () => {},
         disconnected: () => {},
-        message: (msg) => handleMessage(pi, state, api, state.cfg ?? cfg, msg),
+        message: (msg) => {
+          // 会话已替换：这个网关属于死实例，收到了也不能往旧 pi 里送
+          if (state.closed) return;
+          return handleMessage(pi, state, api, state.cfg ?? cfg, msg);
+        },
         interaction: (event) => {
+          if (state.closed) return;
           // 先同步路由（settle 审批 / 派发选择），再立即 ACK（平台要求 5 秒内回应）
           let matched = false;
           try {
@@ -650,6 +668,8 @@ export default function (
 
     // 待命：还有「可能变可用」的候选就 5s 重扫——否则别人退出后没人接管
     const enterStandby = () => {
+      // 会话已替换：旧实例不许再装定时器（否则它会在 pi 把新实例拉起来之前抢走锁）
+      if (state.closed) return;
       if (!state.candidates.some((c) => !unusable.has(c.appId))) {
         log("[lock] 没有可接入的 qqbot（其余在线或凭据不可用），本进程不接入 QQ");
         return;
@@ -659,9 +679,15 @@ export default function (
         () => state.candidates.filter((c) => !unusable.has(c.appId)),
         (claim) => {
           state.stopRetry = null;
+          if (state.closed) {
+            // stopRetry 已跑过，但上一轮 tick 还卡在 await 里：这把锁是死实例抢的，得还回去
+            log("[lock] 实例已销毁（会话已替换），放弃刚抢到的锁");
+            void claim.release().catch(() => {});
+            return;
+          }
           void (async () => {
             const account = pool.find((a) => a.appId === claim.appId);
-            if (!account || state.gateway) {
+            if (!account || state.gateway || state.closed) {
               await claim.release().catch(() => {});
               enterStandby();
               return;
@@ -695,6 +721,9 @@ export default function (
   pi.on("session_shutdown", async (event) => {
     const reason = String((event as any)?.reason ?? "quit");
     log("[shutdown] 清理资源 reason=", reason);
+    // 先把本实例标死：在飞的抢锁 tick / 派发重试 / 网关回调都是 async，
+    // 光靠下面 clearInterval / gateway.stop() 拦不住它们（pi 已经把本实例的 pi 判为 stale）
+    state.closed = true;
     clearCancelTimer(state);
     stopProgressTimer(state);
     const dropped = state.queue.clear();
@@ -890,6 +919,7 @@ function armCancelWatchdog(pi: ExtensionAPI, state: State) {
   clearCancelTimer(state);
   const timer = setTimeout(() => {
     state.cancelTimer = null;
+    if (state.closed) return;
     if (!state.cancelled) return;
     log("[cancel] abort 后", CANCEL_SETTLE_GRACE_MS, "ms 内没有 agent_settled，强制释放 busy");
     state.cancelled = false;
@@ -909,6 +939,10 @@ function armCancelWatchdog(pi: ExtensionAPI, state: State) {
  * （agent_settled 里派发时更是不允许）。错误交给 onDispatchError 重试/回执。
  */
 function startJob(pi: ExtensionAPI, state: State, job: QueuedJob) {
+  if (state.closed) {
+    log("[msg] 实例已销毁（会话已替换），丢弃任务 text=", job.text.slice(0, 60));
+    return;
+  }
   state.currentOpenid = job.openid;
   state.lastOpenid = job.openid;
   state.pickerOwner = job.openid;
@@ -938,10 +972,26 @@ function startJob(pi: ExtensionAPI, state: State, job: QueuedJob) {
   }
 }
 
+/**
+ * pi 在会话替换（newSession/fork/switchSession/reload）或扩展重载后会 invalidate 旧实例，
+ * 之后任何 `pi.*` 调用都抛这句话。它**不可重试**：旧 pi 永远是错的，重试只是把同一个错误
+ * 再刷两遍，还白白多回两条「开始执行队列」的回执。
+ */
+const RE_STALE_RUNTIME = /ctx is stale after session replacement|API is no longer active/i;
+
+export function isStaleRuntimeError(error: unknown): boolean {
+  return RE_STALE_RUNTIME.test(String((error as any)?.message ?? error));
+}
+
 /** 派发失败：先重试（放回队首），多次失败就把错误回给发送者并继续队列 */
 function onDispatchError(pi: ExtensionAPI, state: State, job: QueuedJob, error: unknown) {
   const message = String((error as any)?.message ?? error).slice(0, 200);
   log("[msg] 派发失败:", message);
+  if (state.closed) {
+    // 本实例已被会话替换销毁：旧 pi 派发不了，也不该再回执（新实例会重连并接上）
+    log("[msg] 实例已销毁（会话已替换），放弃这条任务");
+    return;
+  }
   if (state.runStarted) {
     // run 已经启动了：这次报错属于这一轮自己的问题，收尾交给 agent_settled，不能重试
     log("[msg] 本轮已启动过 agent，不重试，等 agent_settled 收尾");
@@ -950,7 +1000,8 @@ function onDispatchError(pi: ExtensionAPI, state: State, job: QueuedJob, error: 
   state.busy = false;
   state.currentOpenid = null;
   job.attempts += 1;
-  if (job.attempts < MAX_DISPATCH_ATTEMPTS) {
+  const stale = isStaleRuntimeError(error);
+  if (!stale && job.attempts < MAX_DISPATCH_ATTEMPTS) {
     state.queue.unshift(job);
     log("[msg]", DISPATCH_RETRY_MS, "ms 后重试（第", job.attempts, "次）");
     const timer = setTimeout(() => drainQueue(pi, state), DISPATCH_RETRY_MS);
@@ -958,7 +1009,10 @@ function onDispatchError(pi: ExtensionAPI, state: State, job: QueuedJob, error: 
     return;
   }
   const api = state.api;
-  if (api) void replyTo(api, state, job.openid, `这条消息执行失败：${message}`);
+  const text = stale
+    ? "这条消息没送进 pi：扩展实例刚被会话替换（/reload、/new 之类）判为失效。请重发一次。"
+    : `这条消息执行失败：${message}`;
+  if (api) void replyTo(api, state, job.openid, text);
   drainQueue(pi, state);
 }
 
@@ -1123,6 +1177,8 @@ async function handleCredentialIntake(
 
 /** 当前任务结束后，取队列里的下一条开始执行（空闲时才会真的派发） */
 function drainQueue(pi: ExtensionAPI, state: State) {
+  // 死实例的 retry / watchdog 定时器还会到这里：先拦住，别拿旧 pi 派发
+  if (state.closed) return;
   if (state.busy || state.dispatching) return;
   const job = state.queue.shift();
   if (!job) return;
@@ -1251,6 +1307,10 @@ export async function handleMessage(
   cfg: QQBotConfig,
   msg: QQMessage,
 ) {
+  if (state.closed) {
+    log("[msg] 实例已销毁（会话已替换），忽略消息 openid=", msg.openid);
+    return;
+  }
   try {
     log("[msg] 收到消息 openid=", msg.openid, "content=", msg.content.slice(0, 100));
     if (cfg.allowlist.length > 0 && !cfg.allowlist.includes(msg.openid)) {
@@ -1748,6 +1808,7 @@ function startProgressTimer(pi: ExtensionAPI, state: State) {
   if (!cfg?.enabled) return;
   const interval = Number.isFinite(cfg.intervalMs) && cfg.intervalMs >= 50 ? cfg.intervalMs : 15000;
   const timer = setInterval(() => {
+    if (state.closed) return;
     void pushProgress(state, "tick");
   }, interval);
   (timer as any).unref?.();

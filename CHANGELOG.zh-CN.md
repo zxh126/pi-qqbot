@@ -5,6 +5,31 @@
 
 > 英文版 changelog：[CHANGELOG.en.md](CHANGELOG.en.md)
 
+## [2.8.1] - 2026-11-29
+
+### Fixed
+
+- **会话替换后旧实例仍接管 QQ，QQ 里的消息报 `This extension ctx is stale`**：`/qq new`、`/reload`
+  （或 TUI 侧的同类操作）连续发生时，会在同一个 pi 进程里留下两个扩展实例，其中一个已经被 pi
+  invalidate（它的 `pi.sendUserMessage()` 每次必抛 `This extension ctx is stale after session replacement
+  or reload`），却还抢到了文件锁、开着 QQ 网关。表现：QQ 里先收到「收到，正在处理」，3 秒重试 3 次后收到
+  「这条消息执行失败：This extension ctx is stale …」，只能重启 pi 恢复。
+  三层一起修：
+  - `session_shutdown` 一进来就把实例标成 `closed`（在 clearInterval / gateway.stop() **之前**），
+    所有异步入口先看标记：待命重扫、抢锁回调、队列出队、派发重试定时器、取消看门狗、进度推送定时器、
+    网关的 `message` / `interaction` 回调。死实例不再抢锁、不再开网关、不再往旧 `pi` 里送消息。
+  - `startClaimRetry` 的 `setInterval` 回调是 async：`stop()` 只置标记，回调 `await claimAny()` 回来后
+    还会照样 `onClaim`。现在 await 之后重查停止标记，抢到的锁立刻 `release()` 还回去。
+  - stale 判定为**终局**：不再重试 3 次、不再重复回「开始执行队列」，改为一次提示
+    「这条消息没送进 pi：扩展实例刚被会话替换判为失效。请重发一次。」
+
+### Tests
+
+- 新增 `test/dispatch-stale.test.mjs`（6 例）：stale 判定、stale 不重试只回一次、`session_shutdown` 置位 +
+  丢队列 + 停网关、closed 实例不再收发、在飞的重试定时器被拦住、`session_start` 复位。
+- `test/lock.test.mjs`（9 例，+1）：注入式 `claimOnce` 验证「await 抢锁期间被 stop → 不 onClaim 且放锁」。
+- 全套 `npm test` 23 个文件全绿。
+
 ## [2.8.0] - 2026-11-07
 
 ### Changed

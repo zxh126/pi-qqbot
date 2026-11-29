@@ -329,6 +329,12 @@ Guards:
   `clone` / `quit` (and the `tree` / `fork` / `resume` picks) invalidate it, and pi then throws
   `This extension ctx is stale after session replacement or reload` on **any** property access. The model
   cache sync is skipped in those cases instead (`REPLACES_RUNTIME` + a guarded read).
+- A **dead instance never speaks again.** `session_shutdown` marks the instance closed before any cleanup, and
+  every async entry point checks that flag first: the standby rescan, the claim callback, the queue drain, the
+  dispatch-retry timer, the cancel watchdog, the progress timer and the gateway `message` / `interaction`
+  callbacks. pi invalidates `pi` on the old instance when the session is replaced, so any of those still running
+  would otherwise pick the lock, open a gateway and dispatch QQ messages into an API that throws — the remote
+  symptom was `收到，正在处理` followed by `这条消息执行失败：This extension ctx is stale …` three retries later.
 
 ### Queueing while busy
 
@@ -529,6 +535,7 @@ The QQ gateway keeps only one active connection per bot. The extension uses a `p
 - other processes stand by, retry every 5 seconds, and claim **any** bot of the list that is free;
 - when the host exits or crashes (30 second heartbeat timeout), a standby process takes over;
 - a host that is only rebuilding its session (`/reload`, `/new`, `/fork`, `/resume`) writes a 20 second reservation next to the lock, so nobody else grabs its bot in the gap;
+- a **closed** instance (one pi already replaced) releases the lock it may still be holding and never arms another rescan: the 5 s retry loop re-checks its stop flag **after** the claim `await` and hands the lock back, so a dying instance cannot take the bot away from the fresh one;
 - the last owner (pid + working directory) is kept in `~/.pi/agent/pi-qqbot-<appId>.owner.json` and is used to tell you that a **new process** took over, and from which directory.
 
 ## Prerequisites
