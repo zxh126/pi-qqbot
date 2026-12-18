@@ -153,7 +153,7 @@ test("超过大小上限的附件记失败，不落盘", async () => {
 test("401 时带凭据重试一次", async () => {
   const dir = dirOf("auth");
   const fetchFn = fakeFetch({ fail401: true, bytes: Buffer.from("ok") });
-  const { saved, failed } = await saveIncoming([{ url: "https://x/protected", filename: "p.txt" }], {
+  const { saved, failed } = await saveIncoming([{ url: "https://multimedia.nt.qq.com.cn/protected", filename: "p.txt" }], {
     dir,
     fetchFn,
     credential: async () => "the-token",
@@ -166,10 +166,24 @@ test("401 时带凭据重试一次", async () => {
   assert.equal(fetchFn.calls[1].headers.Authorization, "QQBot the-token");
 });
 
+test("401 重试只对受信 QQ 域名出示凭据（恶意/被篡改 URL 不泄 token）", async () => {
+  const dir = dirOf("untrusted");
+  const fetchFn = fakeFetch({ fail401: true });
+  const { saved, failed } = await saveIncoming([{ url: "https://evil.example/protected" }], {
+    dir,
+    fetchFn,
+    credential: async () => "the-token",
+  });
+  assert.equal(saved.length, 0);
+  assert.equal(failed.length, 1);
+  assert.equal(fetchFn.calls.length, 1, "不应带凭据重试");
+  assert.match(failed[0].reason, /不受信任/);
+});
+
 test("401 且没有可用凭据 → 失败但不抛异常", async () => {
   const dir = dirOf("noauth");
   const fetchFn = fakeFetch({ fail401: true });
-  const { saved, failed } = await saveIncoming([{ url: "https://x/protected" }], {
+  const { saved, failed } = await saveIncoming([{ url: "https://multimedia.nt.qq.com.cn/protected" }], {
     dir,
     fetchFn,
     credential: null,

@@ -124,13 +124,50 @@ const DEFAULT_PROGRESS_MS = 15000;
 const asObject = (value: unknown): any =>
   value && typeof value === "object" && !Array.isArray(value) ? value : {};
 
-function readFile(): any {
+const strArray = (value: unknown, fallback: string[]): string[] => {
+  if (!Array.isArray(value)) return fallback;
+  return value.map((v) => (typeof v === "string" ? v.trim() : "")).filter(Boolean);
+};
+
+const isValidStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((v) => typeof v === "string" && v.trim().length > 0);
+
+const bool = (value: unknown, fallback: boolean): boolean =>
+  typeof value === "boolean" ? value : fallback;
+
+const posNum = (
+  value: unknown,
+  fallback: number,
+  min = 0,
+  max = Number.MAX_SAFE_INTEGER,
+): number => {
+  if (value === undefined || value === null || value === "" || typeof value === "boolean") return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= min && n <= max ? n : fallback;
+};
+
+/** 读配置：文件不存在返回空对象；读取/解析/类型错误返回 error，由调用方报错并拒绝启动 */
+function readFile(): { data: any; error?: string } {
+  let text: string;
   try {
-    return asObject(JSON.parse(fs.readFileSync(CONFIG_PATH(), "utf8")));
-  } catch {
-    /* 文件不存在或非法不致命，凭据可完全来自环境变量 */
-    return {};
+    text = fs.readFileSync(CONFIG_PATH(), "utf8");
+  } catch (e: any) {
+    if (e?.code === "ENOENT") return { data: {} };
+    return { data: {}, error: `读取配置文件失败：${String(e?.message ?? e).slice(0, 160)}` };
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e: any) {
+    return {
+      data: {},
+      error: `配置文件不是合法 JSON（请修正，避免静默使用默认配置）：${String(e?.message ?? e).slice(0, 160)}`,
+    };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { data: {}, error: "配置文件顶层必须是 JSON 对象" };
+  }
+  return { data: asObject(parsed) };
 }
 
 /** 缺省名字：`bot-<appId 后 6 位>`，方便在多 bot 场景里一眼分辨 */
@@ -151,54 +188,69 @@ export function resolveConfig(
   return {
     appId,
     appSecret,
-    sandbox: entry.sandbox ?? file.sandbox ?? false,
-    allowlist: entry.allowlist ?? file.allowlist ?? [],
-    markdownReply: entry.markdownReply ?? file.markdownReply ?? false,
-    streaming: entry.streaming ?? file.streaming ?? false,
-    toolProgress: entry.toolProgress ?? file.toolProgress ?? false,
+    sandbox: bool(entry.sandbox ?? file.sandbox, false),
+    allowlist: strArray(entry.allowlist ?? file.allowlist, []),
+    markdownReply: bool(entry.markdownReply ?? file.markdownReply, false),
+    streaming: bool(entry.streaming ?? file.streaming, false),
+    toolProgress: bool(entry.toolProgress ?? file.toolProgress, false),
     approve: {
-      tools: entry.approve?.tools ?? file.approve?.tools ?? ["bash", "powershell", "write", "edit"],
-      remember: entry.approve?.remember ?? file.approve?.remember ?? true,
+      tools: (() => {
+        const tools = entry.approve?.tools ?? file.approve?.tools;
+        return isValidStringArray(tools) ? tools : ["bash", "powershell", "write", "edit"];
+      })(),
+      remember: bool(entry.approve?.remember ?? file.approve?.remember, true),
     },
     commands: {
-      passthrough: entry.commands?.passthrough ?? file.commands?.passthrough ?? DEFAULT_COMMANDS.passthrough,
-      allowReload: entry.commands?.allowReload ?? file.commands?.allowReload ?? DEFAULT_COMMANDS.allowReload,
-      allowQuit: entry.commands?.allowQuit ?? file.commands?.allowQuit ?? DEFAULT_COMMANDS.allowQuit,
-      allowUpdate: entry.commands?.allowUpdate ?? file.commands?.allowUpdate ?? DEFAULT_COMMANDS.allowUpdate,
-      allowSession: entry.commands?.allowSession ?? file.commands?.allowSession ?? DEFAULT_COMMANDS.allowSession,
+      passthrough: bool(entry.commands?.passthrough ?? file.commands?.passthrough, DEFAULT_COMMANDS.passthrough),
+      allowReload: bool(entry.commands?.allowReload ?? file.commands?.allowReload, DEFAULT_COMMANDS.allowReload),
+      allowQuit: bool(entry.commands?.allowQuit ?? file.commands?.allowQuit, DEFAULT_COMMANDS.allowQuit),
+      allowUpdate: bool(entry.commands?.allowUpdate ?? file.commands?.allowUpdate, DEFAULT_COMMANDS.allowUpdate),
+      allowSession: bool(entry.commands?.allowSession ?? file.commands?.allowSession, DEFAULT_COMMANDS.allowSession),
     },
     queue: {
-      max: entry.queue?.max ?? file.queue?.max ?? DEFAULT_QUEUE_MAX,
-      ack: entry.queue?.ack ?? file.queue?.ack ?? true,
+      max: posNum(entry.queue?.max ?? file.queue?.max, DEFAULT_QUEUE_MAX, 0, 1000),
+      ack: bool(entry.queue?.ack ?? file.queue?.ack, true),
     },
     progress: {
-      enabled: entry.progress?.enabled ?? file.progress?.enabled ?? true,
-      intervalMs: Number(
-        envInterval ?? entry.progress?.intervalMs ?? file.progress?.intervalMs ?? DEFAULT_PROGRESS_MS,
+      enabled: bool(entry.progress?.enabled ?? file.progress?.enabled, true),
+      intervalMs: posNum(
+        envInterval ?? entry.progress?.intervalMs ?? file.progress?.intervalMs,
+        DEFAULT_PROGRESS_MS,
+        50,
+        3600_000,
       ),
     },
     attachments: {
-      enabled: entry.attachments?.enabled ?? file.attachments?.enabled ?? true,
+      enabled: bool(entry.attachments?.enabled ?? file.attachments?.enabled, true),
       dir: String(entry.attachments?.dir ?? file.attachments?.dir ?? "").trim(),
-      maxBytes: Number(
-        entry.attachments?.maxBytes ?? file.attachments?.maxBytes ?? DEFAULT_ATTACHMENT_MAX_BYTES,
+      maxBytes: posNum(
+        entry.attachments?.maxBytes ?? file.attachments?.maxBytes,
+        DEFAULT_ATTACHMENT_MAX_BYTES,
+        1,
+        512 * 1024 * 1024,
       ),
-      maxPerMessage: Number(
-        entry.attachments?.maxPerMessage ?? file.attachments?.maxPerMessage ?? DEFAULT_ATTACHMENT_MAX_PER_MESSAGE,
+      maxPerMessage: posNum(
+        entry.attachments?.maxPerMessage ?? file.attachments?.maxPerMessage,
+        DEFAULT_ATTACHMENT_MAX_PER_MESSAGE,
+        1,
+        100,
       ),
-      retentionHours: Number(
-        entry.attachments?.retentionHours ?? file.attachments?.retentionHours ?? DEFAULT_ATTACHMENT_RETENTION_HOURS,
+      retentionHours: posNum(
+        entry.attachments?.retentionHours ?? file.attachments?.retentionHours,
+        DEFAULT_ATTACHMENT_RETENTION_HOURS,
+        0,
+        8760,
       ),
-      maxFiles: Number(entry.attachments?.maxFiles ?? file.attachments?.maxFiles ?? DEFAULT_ATTACHMENT_MAX_FILES),
+      maxFiles: posNum(entry.attachments?.maxFiles ?? file.attachments?.maxFiles, DEFAULT_ATTACHMENT_MAX_FILES, 0, 100_000),
     },
     files: {
-      enabled: entry.files?.enabled ?? file.files?.enabled ?? true,
-      maxBytes: Number(entry.files?.maxBytes ?? file.files?.maxBytes ?? DEFAULT_SEND_MAX_BYTES),
-      forceApproval: entry.files?.forceApproval ?? file.files?.forceApproval ?? false,
+      enabled: bool(entry.files?.enabled ?? file.files?.enabled, true),
+      maxBytes: posNum(entry.files?.maxBytes ?? file.files?.maxBytes, DEFAULT_SEND_MAX_BYTES, 1, 512 * 1024 * 1024),
+      forceApproval: bool(entry.files?.forceApproval ?? file.files?.forceApproval, false),
     },
     remote: {
-      notice: entry.remote?.notice ?? file.remote?.notice ?? DEFAULT_REMOTE.notice,
-      guidelines: entry.remote?.guidelines ?? file.remote?.guidelines ?? DEFAULT_REMOTE.guidelines,
+      notice: bool(entry.remote?.notice ?? file.remote?.notice, DEFAULT_REMOTE.notice),
+      guidelines: bool(entry.remote?.guidelines ?? file.remote?.guidelines, DEFAULT_REMOTE.guidelines),
       extra: String(entry.remote?.extra ?? file.remote?.extra ?? DEFAULT_REMOTE.extra).trim(),
     },
   };
@@ -213,8 +265,26 @@ export function resolveConfig(
  *   等价于只有一个名叫 `default` 的账号，行为与 1.x 完全一致。
  */
 export function loadAccounts(): LoadAccountsResult {
-  const file = readFile();
+  const { data: file, error: fileError } = readFile();
   const errors: string[] = [];
+  if (fileError) {
+    // 配置损坏时宁可拒绝启动也不要静默按默认值（allowlist=[]、forceApproval=false）跑
+    return { accounts: [], errors: [fileError] };
+  }
+  // 顶层全局配置也做类型校验：字符串 "false"、非数组 allowlist 等不能静默生效
+  const topInvalid: string[] = [];
+  if (file.allowlist !== undefined && !isValidStringArray(file.allowlist)) {
+    topInvalid.push("allowlist 必须是非空字符串数组");
+  }
+  for (const field of ["attachments", "files", "queue", "progress", "approve", "commands", "remote"] as const) {
+    const section = file[field];
+    if (section !== undefined && (section === null || typeof section !== "object" || Array.isArray(section))) {
+      topInvalid.push(`${field} 必须是对象`);
+    }
+  }
+  if (topInvalid.length > 0) {
+    return { accounts: [], errors: [`配置非法：${topInvalid.join("；")}`] };
+  }
   // 自带 PI_ 前缀；QQ_BOT_APPID/SECRET 是 2.7.0 及以前的旧名字，作为弃用别名保留（只在本变量未设时生效）
   const envAppId = process.env.PI_QQBOT_APPID ?? process.env.QQ_BOT_APPID;
   const envAppSecret = process.env.PI_QQBOT_APPSECRET ?? process.env.QQ_BOT_APPSECRET;
@@ -230,6 +300,9 @@ export function loadAccounts(): LoadAccountsResult {
       errors.push("qqbots 是空数组：至少配置一个 bot，否则插件不会接入 QQ");
       return { accounts: [], errors };
     }
+  } else if (file.qqbots !== undefined && !Array.isArray(file.qqbots)) {
+    errors.push("qqbots 必须是数组（多 bot 配置请使用 [ {...}, ... ]）");
+    return { accounts: [], errors };
   } else if (file.appId || envAppId) {
     entries = [
       {
@@ -263,6 +336,29 @@ export function loadAccounts(): LoadAccountsResult {
     const name = String(raw.name ?? defaultAccountName(appId)).trim() || defaultAccountName(appId);
     if (seenNames.has(name)) {
       errors.push(`${label} 的 name "${name}" 与其他 bot 重复，已跳过（改名后重试）`);
+      continue;
+    }
+    // 类型校验：allowlist 非法（非数组）时跳过该账号，避免静默变成「空名单」放行所有人
+    const invalid: string[] = [];
+    const allowSrc = raw.allowlist ?? file.allowlist;
+    if (allowSrc !== undefined && !isValidStringArray(allowSrc)) {
+      invalid.push("allowlist 必须是非空字符串数组");
+    }
+    for (const [field, section] of [
+      ["attachments", raw.attachments],
+      ["files", raw.files],
+      ["queue", raw.queue],
+      ["progress", raw.progress],
+      ["approve", raw.approve],
+      ["commands", raw.commands],
+      ["remote", raw.remote],
+    ] as const) {
+      if (section !== undefined && (section === null || typeof section !== "object" || Array.isArray(section))) {
+        invalid.push(`${field} 必须是对象`);
+      }
+    }
+    if (invalid.length > 0) {
+      errors.push(`${label} 配置非法：${invalid.join("；")}，已跳过`);
       continue;
     }
     seenAppIds.add(appId);

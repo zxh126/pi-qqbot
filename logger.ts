@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { redactSecrets } from "./redact";
+import { redactDeep, redactSecrets } from "./redact";
 import { LOG_PATH as ACCOUNT_LOG_PATH } from "./constants";
 
 /**
@@ -46,8 +46,24 @@ export function timestamp(date = new Date()): string {
   return `${local}${offset}`;
 }
 
+function stringifyArg(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    try {
+      return String(value);
+    } catch {
+      return "[unserializable]";
+    }
+  }
+}
+
 export function log(...args: unknown[]) {
-  const body = args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ");
+  // 对象先递归脱敏再序列化，避免 circular/BigInt 让 log 抛异常，也避免嵌套秘密漏网
+  const body = args
+    .map((a) => stringifyArg(typeof a === "string" ? a : redactDeep(a)))
+    .join(" ");
   // 日志会留在磁盘上：落盘前统一脱敏（Authorization、token=、URL userinfo、私钥块等）
   const line = `[${timestamp()}] ${redactSecrets(body)}\n`;
   try {

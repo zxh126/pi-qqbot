@@ -6,8 +6,13 @@ const OP_DISPATCH = 0;
 const OP_HEARTBEAT = 1;
 const OP_IDENTIFY = 2;
 const OP_RESUME = 6;
+const OP_RECONNECT = 7;
+const OP_INVALID_SESSION = 9;
 const OP_HELLO = 10;
 const OP_HEARTBEAT_ACK = 11;
+
+/** 连接后等待 HELLO 的最长时间；超时说明握手卡死，主动重连 */
+const HANDSHAKE_TIMEOUT_MS = 15_000;
 
 export interface QQAttachment {
   /** 签名下载地址（带 rkey，有效期很短，收到就要下） */
@@ -55,6 +60,8 @@ export class QQGateway {
   private lastSeq: number | null = null;
   private resumeAttempted = false;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastAckAt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private stopped = false;
@@ -81,6 +88,22 @@ export class QQGateway {
     this.connect().catch(() => this.scheduleReconnect());
   }
 
+  /** 给获取网关地址的异步调用加超时，避免卡死整个连接流程 */
+  private async fetchGatewayUrl(): Promise<string> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        this.opts.getGatewayUrl(),
+        new Promise<string>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("getGatewayUrl 超时")), 10_000);
+          (timer as any).unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   stop() {
     this.stopped = true;
     this.cleanup();
@@ -89,17 +112,26 @@ export class QQGateway {
   private cleanup() {
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = null;
+    if (this.handshakeTimer) clearTimeout(this.handshakeTimer);
+    this.handshakeTimer = null;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     if (this.ws) {
-      this.ws.removeAllListeners();
+      const ws = this.ws;
+      this.ws = null;
+      ws.removeAllListeners();
+      // 保留一个 noop error 监听器：close/terminate 过程中迟到的 error 不能变成 unhandled error
+      ws.on("error", () => {});
       try {
-        this.ws.close();
+        ws.terminate();
       } catch {
-        /* ignore */
+        try {
+          ws.close();
+        } catch {
+          /* ignore */
+        }
       }
     }
-    this.ws = null;
   }
 
   private scheduleReconnect() {
@@ -119,13 +151,30 @@ export class QQGateway {
   }
 
   private async connect() {
+    if (this.stopped) return;
     log("[gateway] 开始连接...");
-    const url = await this.opts.getGatewayUrl();
+    const url = await this.fetchGatewayUrl();
+    // await 期间可能 stop()/会话替换：绝不能再建新连接
+    if (this.stopped) return;
     log("[gateway] 网关地址:", url);
     const ws = new WebSocket(url);
     this.ws = ws;
+    if (this.handshakeTimer) clearTimeout(this.handshakeTimer);
+    this.handshakeTimer = setTimeout(() => {
+      this.handshakeTimer = null;
+      if (this.ws === ws) {
+        log("[gateway] 等待 HELLO 超时，主动断开重连");
+        try {
+          ws.terminate();
+        } catch {
+          /* ignore */
+        }
+      }
+    }, HANDSHAKE_TIMEOUT_MS);
+    (this.handshakeTimer as any).unref?.();
     ws.on("open", () => log("[gateway] WebSocket 已连接，等待 HELLO..."));
     ws.on("message", (raw: any) => {
+      if (this.ws !== ws) return; // 旧连接迟到消息
       let pkt: any;
       try {
         pkt = JSON.parse(raw.toString());
@@ -133,35 +182,80 @@ export class QQGateway {
         log("[gateway] 丢弃非 JSON 网关帧:", String(e).slice(0, 120));
         return;
       }
-      this.handlePacket(pkt);
+      this.handlePacket(pkt, ws);
     });
     ws.on("close", (code: number) => {
+      if (this.ws !== ws) return; // 旧连接的迟到事件，别干扰新连接
+      this.ws = null;
+      if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+      if (this.handshakeTimer) clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
       log("[gateway] WebSocket 关闭 code=", code);
-      this.opts.disconnected();
+      try {
+        this.opts.disconnected();
+      } catch (e) {
+        log("[gateway] disconnected 回调异常:", String(e));
+      }
       this.scheduleReconnect();
     });
     ws.on("error", (e: any) => {
       log("[gateway] WebSocket 错误:", String(e?.message ?? e));
-      ws.terminate();
+      try {
+        ws.terminate();
+      } catch {
+        /* ignore */
+      }
     });
   }
 
-  private handlePacket(pkt: any) {
+  private handlePacket(pkt: any, ws: WebSocket) {
     switch (pkt.op) {
       case OP_HELLO: {
-        const interval = pkt.d.heartbeat_interval;
+        if (this.handshakeTimer) clearTimeout(this.handshakeTimer);
+        this.handshakeTimer = null;
+        const rawInterval = Number(pkt.d?.heartbeat_interval);
+        const interval = Number.isFinite(rawInterval) && rawInterval >= 1000 ? rawInterval : 30_000;
         this.startHeartbeat(interval);
         if (this.sessionId !== null && this.lastSeq !== null) {
           this.resumeAttempted = true;
-          void this.sendResume().catch(() => this.ws?.terminate());
+          void this.sendResume(ws).catch(() => {
+            if (this.ws === ws) ws.terminate();
+          });
         } else {
           this.resumeAttempted = false;
-          void this.sendIdentify().catch(() => this.ws?.terminate());
+          void this.sendIdentify(ws).catch(() => {
+            if (this.ws === ws) ws.terminate();
+          });
         }
         break;
       }
       case OP_HEARTBEAT_ACK:
+        this.lastAckAt = Date.now();
         break;
+      case OP_RECONNECT: {
+        // 平台要求重连（保留 session 走 resume）
+        log("[gateway] 收到 OP_RECONNECT，主动重连");
+        try {
+          this.ws?.terminate();
+        } catch {
+          /* ignore */
+        }
+        break;
+      }
+      case OP_INVALID_SESSION: {
+        // session 失效：清掉恢复凭据，下次连接重新 identify
+        log("[gateway] 收到 OP_INVALID_SESSION，清除 session 重新 identify");
+        this.sessionId = null;
+        this.lastSeq = null;
+        this.resumeAttempted = false;
+        try {
+          this.ws?.terminate();
+        } catch {
+          /* ignore */
+        }
+        break;
+      }
       case OP_DISPATCH: {
         this.lastSeq = pkt.s ?? this.lastSeq;
         const d = pkt.d ?? {};
@@ -174,10 +268,11 @@ export class QQGateway {
     }
   }
 
-  private async sendIdentify() {
+  private async sendIdentify(ws: WebSocket) {
     const token = await this.opts.getToken();
+    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
     log("[gateway] 发送 identify...");
-    this.ws?.send(
+    ws.send(
       JSON.stringify({
         op: OP_IDENTIFY,
         d: { token: `QQBot ${token}`, intents: this.opts.intents, shard: [0, 1] },
@@ -185,9 +280,10 @@ export class QQGateway {
     );
   }
 
-  private async sendResume() {
+  private async sendResume(ws: WebSocket) {
     const token = await this.opts.getToken();
-    this.ws?.send(
+    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(
       JSON.stringify({
         op: OP_RESUME,
         d: { token: `QQBot ${token}`, session_id: this.sessionId, seq: this.lastSeq },
@@ -197,9 +293,31 @@ export class QQGateway {
 
   private startHeartbeat(intervalMs: number) {
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.lastAckAt = Date.now();
     this.heartbeatTimer = setInterval(() => {
-      this.ws?.send(JSON.stringify({ op: OP_HEARTBEAT, d: this.lastSeq }));
+      const ws = this.ws;
+      if (!ws) return;
+      // 连续 2.5 个周期没收到 HEARTBEAT_ACK：半开连接/平台无响应，主动断开重连
+      if (Date.now() - this.lastAckAt > intervalMs * 2.5) {
+        log("[gateway] 心跳 ACK 超时（", intervalMs, "ms 间隔），断开重连");
+        try {
+          ws.terminate();
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+      try {
+        ws.send(JSON.stringify({ op: OP_HEARTBEAT, d: this.lastSeq }));
+      } catch {
+        try {
+          ws.terminate();
+        } catch {
+          /* ignore */
+        }
+      }
     }, intervalMs);
+    (this.heartbeatTimer as any).unref?.();
   }
 
   private handleDispatch(t: string, d: any) {

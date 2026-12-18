@@ -133,12 +133,18 @@ interface State {
   bridgeReply: ((text: string, keyboard?: InlineKeyboard) => void) | null;
   /** 本轮已被用户取消：settle 时丢弃半截回复 */
   cancelled: boolean;
+  /** 取消宽限期内记住发起人，允许其重复 /cancel（currentOpenid 已提前清空） */
+  cancelledBy: string | null;
   /** 忙碌时收到的任务：当前任务 settle 后逐条执行 */
   queue: MessageQueue;
   /** 正在出队派发（防 settled / 重试竞态下重复派发） */
   dispatching: boolean;
   /** 当前派发的任务已经真的启动了 run（agent_start 过）：此时报错不重试，避免重复执行 */
   runStarted: boolean;
+  /** 派发代号：每次 startJob 递增（日志/排查用） */
+  runEpoch: number;
+  /** 周期清理附件临时目录的定时器 */
+  attachmentTimer: ReturnType<typeof setInterval> | null;
   /** /cancel 之后等 agent_settled 的兜底定时器 */
   cancelTimer: ReturnType<typeof setTimeout> | null;
   /** 任务进度摘要 */
@@ -173,6 +179,10 @@ interface State {
   attachmentFetch: typeof fetch | null;
   /** 当前 bot 的 REST 基址（发文件用） */
   restBase: string | null;
+  /** 状态栏用：当前会话语境（只调 ui.setStatus） */
+  statusCtx: ExtensionContext | null;
+  /** QQ 网关是否已连接（READY / RESUMED） */
+  gatewayConnected: boolean;
 }
 
 /** 扩展运行所需的状态（导出只为测试用） */
@@ -195,9 +205,12 @@ export function createInitialState(): State {
     pickerOwner: null,
     bridgeReply: null,
     cancelled: false,
+    cancelledBy: null,
     queue: new MessageQueue(),
     dispatching: false,
     runStarted: false,
+    runEpoch: 0,
+    attachmentTimer: null,
     cancelTimer: null,
     progress: new ProgressTracker(),
     progressTimer: null,
@@ -218,7 +231,37 @@ export function createInitialState(): State {
     account: null,
     candidates: [],
     claimNote: null,
+    statusCtx: null,
+    gatewayConnected: false,
   };
+}
+
+const QQ_STATUS_KEY = "pi-qqbot";
+// 故意用单色文字图标而不是彩色 emoji：emoji 不跟随 ANSI 前景色，无法用灰色表示未连接
+const QQ_STATUS_ICON = "QQ";
+
+/**
+ * 状态栏：QQ 图标 + 当前接入的 bot 名称（参考 pi-keepawake 的 statusCtx/renderStatus 写法）。
+ * 已连接 = 正常色，未接入/连接中/断开 = 灰色（dim）。
+ */
+function updateQqStatus(state: State) {
+  const ctx = state.statusCtx;
+  if (!ctx || ctx.hasUI === false) return;
+  const ui = ctx.ui;
+  if (!ui?.setStatus) return;
+  try {
+    const name = state.account?.name?.trim();
+    const label = name ? `${QQ_STATUS_ICON} ${name}` : QQ_STATUS_ICON;
+    const connected = !state.closed && state.gatewayConnected && !!state.api;
+    const text = connected
+      ? label
+      : typeof ui.theme?.fg === "function"
+        ? ui.theme.fg("dim", label)
+        : label;
+    ui.setStatus(QQ_STATUS_KEY, text);
+  } catch {
+    /* ctx 可能已 stale：状态栏失败不影响主流程 */
+  }
 }
 
 export default function (
@@ -365,6 +408,7 @@ export default function (
     state.busy = false;
     state.ctx = null;
     state.cancelled = false;
+    state.cancelledBy = null;
     state.runStarted = false;
     if (cancelled) {
       log("[reply] 本轮已被取消，丢弃半截回复（长度", text.length, "）");
@@ -392,8 +436,9 @@ export default function (
       }
     } else if (text && openid && state.api) {
       log("[reply] agent_settled，回复 openid=", openid, "text=", text.slice(0, 80));
+      const safeText = redactSecrets(text);
       let delivered = true;
-      for (const chunk of splitText(text)) {
+      for (const chunk of splitText(safeText)) {
         await state.api.sendC2C(openid, chunk, { format: replyFormat(state) }).catch((e) => {
           delivered = false;
           log("[reply] 发送失败:", String(e));
@@ -401,8 +446,8 @@ export default function (
       }
       if (!delivered) {
         // 配额耗尽等情况：缓存下来，用户下次发消息时补发
-        state.undelivered = { openid, text };
-        log("[reply] 最终答案发送失败，已缓存待补发（openid=", openid, "len=", text.length, "）");
+        state.undelivered = { openid, text: safeText };
+        log("[reply] 最终答案发送失败，已缓存待补发（openid=", openid, "len=", safeText.length, "）");
       }
     }
     // 本轮结束：取队列里的下一条继续执行（不 await，避免卡住 settled 的派发阶段）
@@ -427,14 +472,14 @@ export default function (
 
     // 强制审批（files.forceApproval=true 的外发文件）每次都问：不吃「以后都同意」，也不吃会话内记住的决策
     if (!forced) {
-      // 会话级自动同意（用户回复过「以后都同意」）：本会话内直接放行，不落盘、不跨会话
-      if (state.approver.autoAllowed) {
+      // 会话级自动同意（用户回复过「以后都同意」）：按用户隔离，只放行该用户自己的工具调用
+      if (state.approver.autoAllowedFor(openid)) {
         log("[approve] 自动同意放行:", toolName);
         return;
       }
 
       // 会话内已记住的决策
-      const remembered = cfg.approve.remember ? state.approver.isRemembered(toolName) : undefined;
+      const remembered = cfg.approve.remember ? state.approver.isRemembered(toolName, openid) : undefined;
       if (remembered === "allow") return; // 已记住放行
       if (remembered === "block") return { block: true, reason: `QQ 用户已拒绝 ${toolName}` };
       if (remembered === "terminate") return { block: true, terminate: true, reason: "已停止" };
@@ -442,10 +487,14 @@ export default function (
 
     const summary = summarizeTool(ev);
     log("[approve] 工具需要审批:", summary);
-    const { seq, done } = state.approver.register(summary, () => {
-      // 超时通知
-      state.api?.sendC2C(openid, `审批 #${seq} 已超时，已自动拒绝。`, { format: replyFormat(state) }).catch(() => {});
-    });
+    const { seq, done } = state.approver.register(
+      summary,
+      () => {
+        // 超时通知
+        state.api?.sendC2C(openid, `审批 #${seq} 已超时，已自动拒绝。`, { format: replyFormat(state) }).catch(() => {});
+      },
+      { strict: forced, openid },
+    );
     await state.api
       .sendC2C(openid, state.approver.render(seq, { strict: forced }), {
         format: replyFormat(state),
@@ -455,7 +504,7 @@ export default function (
     const decision = await done;
 
     if (decision === "allow") {
-      if (!forced && cfg.approve.remember) state.approver.remember(toolName, "allow");
+      if (!forced && cfg.approve.remember) state.approver.remember(toolName, "allow", openid);
       log("[approve] 用户批准 #", seq);
       return;
     }
@@ -469,7 +518,7 @@ export default function (
       return { block: true, reason: `QQ 审批超时（#${seq}）：${summary}` };
     }
     // block（用户显式拒绝）
-    if (!forced && cfg.approve.remember) state.approver.remember(toolName, "block");
+    if (!forced && cfg.approve.remember) state.approver.remember(toolName, "block", openid);
     log("[approve] 用户拒绝 #", seq);
     return { block: true, reason: `QQ 用户拒绝了 ${summary}` };
   });
@@ -481,6 +530,57 @@ export default function (
     state.closed = false;
     // 只读地存一份上下文：注册新 endpoint 时要拿 modelRegistry 借内置目录的模型元数据
     state.registryCtx = ctx ?? state.registryCtx;
+    // 状态栏图标（未连接时先显示灰色）
+    state.statusCtx = ctx ?? state.statusCtx;
+    state.gatewayConnected = false;
+    updateQqStatus(state);
+    // 复用同一实例 / 重入时先清掉上一轮遗留的定时器、网关与锁
+    if (state.stopRetry) {
+      state.stopRetry();
+      state.stopRetry = null;
+    }
+    if (state.gateway) {
+      state.gateway.stop();
+      state.gateway = null;
+    }
+    clearCancelTimer(state);
+    if (state.attachmentTimer) {
+      clearInterval(state.attachmentTimer);
+      state.attachmentTimer = null;
+    }
+    stopProgressTimer(state);
+    state.busy = false;
+    state.dispatching = false;
+    state.currentOpenid = null;
+    state.ctx = null;
+    state.cancelled = false;
+    state.cancelledBy = null;
+    state.runStarted = false;
+    state.replyBuffer.reset();
+    state.lastOpenid = null;
+    state.pickerOwner = null;
+    state.bridgeReply = null;
+    state.undelivered = null;
+    state.claimNote = null;
+    state.api = null;
+    state.cfg = null;
+    state.account = null;
+    state.getToken = null;
+    state.attachmentFetch = null;
+    state.restBase = null;
+    state.picker = null;
+    state.lastError = null;
+    state.billing = null;
+    if (state.releaseLock) {
+      const release = state.releaseLock;
+      state.releaseLock = null;
+      try {
+        await release();
+      } catch {
+        /* ignore */
+      }
+    }
+
     const { accounts, errors } = loadAccounts();
     for (const message of errors) log("[setup] 配置问题:", message);
     if (accounts.length === 0) {
@@ -571,25 +671,37 @@ export default function (
       }
 
       const restBase = cfg.sandbox ? REST_BASE_SANDBOX : REST_BASE_PROD;
-      const api = new QQApi({ restBase, getToken: () => auth.getToken() });
+      const api = new QQApi({
+        restBase,
+        getToken: () => auth.getToken(),
+        onUnauthorized: (token) => (auth as any)?.invalidate?.(token),
+      });
       state.api = api;
       state.getToken = () => auth.getToken();
       state.restBase = restBase;
 
-      // 顺手清掉上一轮留下的临时附件（失败不影响启动）
+      // 顺手清掉上一轮留下的临时附件（失败不影响启动）；长驻进程按小时周期继续清理
       const attCfg = attachmentConfig(cfg);
       if (attCfg.enabled) {
         const attDir = attCfg.dir || defaultAttachmentDir(cfg.appId);
-        void sweepAttachmentDir(attDir, {
-          retentionHours: attCfg.retentionHours,
-          maxFiles: attCfg.maxFiles,
-        })
-          .then((r) => {
-            if (r.removed > 0) log("[attachment] 清理临时附件", r.removed, "个", `(dir=${attDir})`);
+        const sweep = () => {
+          void sweepAttachmentDir(attDir, {
+            retentionHours: attCfg.retentionHours,
+            maxFiles: attCfg.maxFiles,
           })
-          .catch((e) => log("[attachment] 清理失败:", String(e).slice(0, 160)));
+            .then((r) => {
+              if (r.removed > 0) log("[attachment] 清理临时附件", r.removed, "个", `(dir=${attDir})`);
+            })
+            .catch((e) => log("[attachment] 清理失败:", String(e).slice(0, 160)));
+        };
+        if (state.attachmentTimer) clearInterval(state.attachmentTimer);
+        sweep();
+        state.attachmentTimer = setInterval(sweep, 60 * 60 * 1000);
+        (state.attachmentTimer as any).unref?.();
       }
 
+      state.gatewayConnected = false;
+      updateQqStatus(state);
       if (options?.disableGateway) {
         log("[setup] 测试模式：跳过 QQ 网关");
         return;
@@ -598,15 +710,32 @@ export default function (
         getGatewayUrl: createGatewayUrlFetcher(restBase, () => auth.getToken()),
         getToken: () => auth.getToken(),
         intents: INTENT_GROUP_AND_C2C | INTENT_INTERACTION,
-        connected: () => {},
-        disconnected: () => {},
+        connected: () => {
+          // 旧网关（已被新会话替换）的回调不能污染新会话状态
+          if (state.gateway !== gateway) return;
+          state.gatewayConnected = true;
+          updateQqStatus(state);
+        },
+        disconnected: () => {
+          if (state.gateway !== gateway) return;
+          state.gatewayConnected = false;
+          updateQqStatus(state);
+        },
         message: (msg) => {
-          // 会话已替换：这个网关属于死实例，收到了也不能往旧 pi 里送
-          if (state.closed) return;
+          // 会话已替换 / 网关已被替换：这个网关属于死实例，收到了也不能往旧 pi 里送
+          if (state.closed || state.gateway !== gateway) return;
           return handleMessage(pi, state, api, state.cfg ?? cfg, msg);
         },
         interaction: (event) => {
-          if (state.closed) return;
+          if (state.closed || state.gateway !== gateway) {
+            // 死实例仍要 ACK（用它自己的 api），否则用户端按钮一直 loading
+            if (event.id) {
+              void api.acknowledgeInteraction(String(event.id), 3).catch((e) => {
+                log("[interaction] 关闭态 ACK 失败:", String(e));
+              });
+            }
+            return;
+          }
           // 先同步路由（settle 审批 / 派发选择），再立即 ACK（平台要求 5 秒内回应）
           let matched = false;
           try {
@@ -650,6 +779,12 @@ export default function (
       }
       try {
         const auth = await verifyAccount(account);
+        if (state.closed) {
+          // 验凭据期间实例被销毁（/reload、/new）：不能再用死实例启动网关/泄漏锁
+          await claim.release().catch(() => {});
+          log("[lock] 实例已销毁（验凭据期间），放弃刚抢到的锁");
+          return false;
+        }
         applyClaim(claim, account, auth);
         return true;
       } catch (e) {
@@ -694,6 +829,11 @@ export default function (
             }
             try {
               const auth = await verifyAccount(account);
+              if (state.closed) {
+                await claim.release().catch(() => {});
+                log("[lock] 实例已销毁（验凭据期间），放弃刚抢到的锁");
+                return;
+              }
               applyClaim(claim, account, auth);
             } catch (e) {
               await claim.release().catch(() => {});
@@ -724,8 +864,41 @@ export default function (
     // 先把本实例标死：在飞的抢锁 tick / 派发重试 / 网关回调都是 async，
     // 光靠下面 clearInterval / gateway.stop() 拦不住它们（pi 已经把本实例的 pi 判为 stale）
     state.closed = true;
+    state.gatewayConnected = false;
+    // 清掉状态栏 QQ 图标（新实例会在自己的 session_start 重新画）
+    try {
+      state.statusCtx?.ui?.setStatus?.(QQ_STATUS_KEY, undefined);
+    } catch {
+      /* ignore */
+    }
+    state.statusCtx = null;
     clearCancelTimer(state);
+    if (state.attachmentTimer) {
+      clearInterval(state.attachmentTimer);
+      state.attachmentTimer = null;
+    }
     stopProgressTimer(state);
+    state.progress.stop();
+    // 先终止所有待审批（让挂起的 tool_call 立即收尾），再清审批记忆/自动同意
+    const terminated = state.approver.terminateAll();
+    state.approver.reset();
+    if (terminated > 0) log("[shutdown] 终止待审批请求", terminated, "个");
+    state.busy = false;
+    state.dispatching = false;
+    state.currentOpenid = null;
+    state.ctx = null;
+    state.cancelled = false;
+    state.cancelledBy = null;
+    state.runStarted = false;
+    state.replyBuffer.reset();
+    state.picker = null;
+    state.lastOpenid = null;
+    state.pickerOwner = null;
+    state.bridgeReply = null;
+    state.undelivered = null;
+    state.claimNote = null;
+    state.api = null;
+    state.lastError = null;
     const dropped = state.queue.clear();
     if (dropped.length > 0) log("[shutdown] 丢弃队列任务", dropped.length, "条");
     if (state.stopRetry) state.stopRetry();
@@ -831,9 +1004,10 @@ function isCancelIntent(text: string): boolean {
 /** files 配置兜底：老配置 / 测试里可能没这个键 */
 function filesConfig(cfg: QQBotConfig): { enabled: boolean; maxBytes: number; forceApproval: boolean } {
   const raw = (cfg as any)?.files;
+  const maxBytes = Number(raw?.maxBytes ?? DEFAULT_SEND_MAX_BYTES);
   return {
     enabled: raw?.enabled ?? true,
-    maxBytes: Number(raw?.maxBytes ?? DEFAULT_SEND_MAX_BYTES),
+    maxBytes: Number.isFinite(maxBytes) && maxBytes >= 1 ? maxBytes : DEFAULT_SEND_MAX_BYTES,
     forceApproval: raw?.forceApproval === true,
   };
 }
@@ -883,13 +1057,17 @@ function formatSize(bytes: number): string {
 }
 function attachmentConfig(cfg: QQBotConfig): AttachmentConfig {
   const raw = (cfg as any)?.attachments;
+  const num = (value: unknown, fallback: number, min = 0): number => {
+    const n = Number(value ?? fallback);
+    return Number.isFinite(n) && n >= min ? n : fallback;
+  };
   return {
     enabled: raw?.enabled ?? true,
     dir: String(raw?.dir ?? "").trim(),
-    maxBytes: Number(raw?.maxBytes ?? DEFAULT_ATTACHMENT_MAX_BYTES),
-    maxPerMessage: Number(raw?.maxPerMessage ?? DEFAULT_ATTACHMENT_MAX_PER_MESSAGE),
-    retentionHours: Number(raw?.retentionHours ?? DEFAULT_ATTACHMENT_RETENTION_HOURS),
-    maxFiles: Number(raw?.maxFiles ?? DEFAULT_ATTACHMENT_MAX_FILES),
+    maxBytes: num(raw?.maxBytes, DEFAULT_ATTACHMENT_MAX_BYTES, 1),
+    maxPerMessage: num(raw?.maxPerMessage, DEFAULT_ATTACHMENT_MAX_PER_MESSAGE, 1),
+    retentionHours: num(raw?.retentionHours, DEFAULT_ATTACHMENT_RETENTION_HOURS, 0),
+    maxFiles: num(raw?.maxFiles, DEFAULT_ATTACHMENT_MAX_FILES, 0),
   };
 }
 
@@ -913,22 +1091,30 @@ function isBusy(state: State): boolean {
 
 /**
  * /cancel 之后 abort() 是异步的：正常路径靠 agent_settled 释放 busy 并继续队列；
- * 万一 abort 没能触发 settled（比如那一轮正好已经结束），宽限期后强制解锁。
+ * 万一 abort 没能触发 settled（比如那一轮正好已经结束），宽限期后检查 ctx.isIdle()。
+ * 仍不空闲说明旧 run 还在运行，继续等待，绝不能抢跑下一轮（否则迟到 settled 会清掉新任务状态）。
  */
-function armCancelWatchdog(pi: ExtensionAPI, state: State) {
+function armCancelWatchdog(pi: ExtensionAPI, state: State, delayMs = CANCEL_SETTLE_GRACE_MS) {
   clearCancelTimer(state);
   const timer = setTimeout(() => {
     state.cancelTimer = null;
-    if (state.closed) return;
-    if (!state.cancelled) return;
-    log("[cancel] abort 后", CANCEL_SETTLE_GRACE_MS, "ms 内没有 agent_settled，强制释放 busy");
+    if (state.closed || !state.cancelled) return;
+    const ctx = state.ctx as any;
+    if (ctx && typeof ctx.isIdle === "function" && !ctx.isIdle()) {
+      log("[cancel] abort 后仍未空闲，继续等待 agent_settled");
+      armCancelWatchdog(pi, state, 1000);
+      return;
+    }
+    log("[cancel] abort 后", delayMs, "ms 内没有 agent_settled，确认已空闲后释放 busy");
     state.cancelled = false;
+    state.cancelledBy = null;
     state.busy = false;
     state.ctx = null;
     state.currentOpenid = null;
     state.replyBuffer.reset();
+    state.runEpoch += 1;
     drainQueue(pi, state);
-  }, CANCEL_SETTLE_GRACE_MS);
+  }, delayMs);
   (timer as any).unref?.();
   state.cancelTimer = timer;
 }
@@ -951,7 +1137,9 @@ function startJob(pi: ExtensionAPI, state: State, job: QueuedJob) {
   };
   state.busy = true;
   state.cancelled = false;
+  state.cancelledBy = null;
   state.runStarted = false;
+  state.runEpoch += 1;
   state.replyBuffer.reset();
   clearCancelTimer(state);
   log(
@@ -1255,9 +1443,16 @@ async function handleCancel(
   api: QQApi,
   openid: string,
 ): Promise<void> {
-  const terminated = state.approver.terminateAll();
-  const dropped = state.queue.clear();
   const running = state.busy || Boolean(state.ctx?.signal);
+  // 取消宽限期内 currentOpenid 已清空，但发起人仍可再次取消/确认
+  const runningOwner = state.cancelled ? state.cancelledBy : state.currentOpenid;
+  // 运行中的任务只允许发起人取消/终止审批；发起人缺失时同样拒绝（fail closed）
+  if (running && runningOwner !== openid) {
+    await replyTo(api, state, openid, "当前任务由另一位用户发起，只有发起人可以取消。");
+    return;
+  }
+  const terminated = state.approver.terminateAll(openid);
+  const dropped = state.queue.clear(openid);
   if (!running) {
     const parts: string[] = [];
     if (terminated > 0) parts.push(`已终止 ${terminated} 个待审批请求`);
@@ -1276,10 +1471,10 @@ async function handleCancel(
   stopProgressTimer(state);
   state.progress.stop();
   state.cancelled = true;
+  state.cancelledBy = openid;
   state.replyBuffer.reset();
   state.currentOpenid = null; // 被中止的 run 不再往 QQ 发半截回复
-  const ctx = state.ctx;
-  state.ctx = null;
+  const ctx = state.ctx; // 保留到 watchdog 用 ctx.isIdle() 确认旧 run 结束
   try {
     ctx?.abort();
     log("[cancel] 已请求中止当前 run，终止待审批", terminated, "个，清空队列", dropped.length, "条");
@@ -1300,7 +1495,45 @@ async function handleCancel(
 }
 
 // ---- QQ 消息处理 ----
-export async function handleMessage(
+// 同一 state 内串行化 handleMessage：gateway 是同步回调不 await 它，而处理里有 await
+// （附件下载、回执发送），两并发消息会同时看到「空闲」并各自 startJob。
+const messageChains = new WeakMap<State, Promise<void>>();
+const controlChains = new WeakMap<State, Promise<void>>();
+
+/** 控制类消息（取消/审批/队列/picker 选择）不参与普通消息队列，避免排在慢附件下载或 30s 网络超时后面 */
+function isControlMessage(state: State, msg: QQMessage): boolean {
+  if ((msg.attachments?.length ?? 0) > 0) return false;
+  const text = msg.content.trim();
+  if (!text) return false;
+  if (isCancelIntent(text)) return true;
+  if (/^\/(?:cancel|queue)\b/i.test(text)) return true;
+  if (/^\/qq\s+pick\b/i.test(text)) return true;
+  const parsed = state.approver.parseReply(text);
+  if (!parsed) return false;
+  if (parsed.decision === "terminate" || parsed.decision === "always" || parsed.decision === "revoke") return true;
+  return state.approver.pendingCount > 0;
+}
+
+export function handleMessage(
+  pi: ExtensionAPI,
+  state: State,
+  api: QQApi,
+  cfg: QQBotConfig,
+  msg: QQMessage,
+): Promise<void> {
+  const control = isControlMessage(state, msg);
+  const chains = control ? controlChains : messageChains;
+  const prev = chains.get(state) ?? Promise.resolve();
+  const next = prev
+    .then(() => handleMessageInner(pi, state, api, cfg, msg))
+    .catch((e) => {
+      log("[msg] 消息处理异常:", String(e));
+    });
+  chains.set(state, next);
+  return next;
+}
+
+async function handleMessageInner(
   pi: ExtensionAPI,
   state: State,
   api: QQApi,
@@ -1395,7 +1628,13 @@ export async function handleMessage(
             void replyTo(api, state, msg.openid, text, keyboard);
           };
           log("[cmd] 选择编号", index, "kind=", state.picker.kind);
-          pi.sendUserMessage(`/qq pick ${index}`, { expandPromptTemplates: true });
+          try {
+            void Promise.resolve(pi.sendUserMessage(`/qq pick ${index}`, { expandPromptTemplates: true })).catch((e) => {
+              log("[cmd] 选择派发失败:", String(e));
+            });
+          } catch (e) {
+            log("[cmd] 选择派发失败:", String(e));
+          }
           return;
         }
         // 模型分页：回复「下一页 / 上一页」翻页
@@ -1415,7 +1654,13 @@ export async function handleMessage(
             void replyTo(api, state, msg.openid, text, keyboard);
           };
           log("[cmd] 选择翻页", nav, "kind=", state.picker.kind);
-          pi.sendUserMessage(`/qq pick ${nav}`, { expandPromptTemplates: true });
+          try {
+            void Promise.resolve(pi.sendUserMessage(`/qq pick ${nav}`, { expandPromptTemplates: true })).catch((e) => {
+              log("[cmd] 翻页派发失败:", String(e));
+            });
+          } catch (e) {
+            log("[cmd] 翻页派发失败:", String(e));
+          }
           return;
         }
         if (/^(取消|算了|cancel)$/i.test(msg.content.trim())) {
@@ -1518,15 +1763,15 @@ export async function handleMessage(
     const parsed = hasAttachment ? null : state.approver.parseReply(msg.content.trim());
     if (parsed) {
       if (parsed.decision === "terminate") {
-        const n = state.approver.terminateAll();
-        state.approver.setAutoAllow(false);
+        const n = state.approver.terminateAll(msg.openid);
+        state.approver.setAutoAllow(false, msg.openid);
         await replyTo(api, state, msg.openid, `已终止 ${n} 个待审批请求，自动同意已关闭`);
         return;
       }
       if (parsed.decision === "always") {
-        // 「以后都同意」= 本会话内全部放行：立刻开启开关并放行当前所有待审批
-        state.approver.setAutoAllow(true);
-        const n = state.approver.allowAll();
+        // 「以后都同意」= 本会话内该用户全部放行（按 openid 隔离）
+        state.approver.setAutoAllow(true, msg.openid);
+        const n = state.approver.allowAll(msg.openid);
         log("[approve] 开启会话级自动同意，放行", n, "个待审批");
         await replyTo(
           api,
@@ -1540,8 +1785,8 @@ export async function handleMessage(
         return;
       }
       if (parsed.decision === "revoke") {
-        const was = state.approver.autoAllowed;
-        state.approver.setAutoAllow(false);
+        const was = state.approver.autoAllowedFor(msg.openid);
+        state.approver.setAutoAllow(false, msg.openid);
         log("[approve] 关闭自动同意 was=", was);
         await replyTo(
           api,
@@ -1552,9 +1797,9 @@ export async function handleMessage(
         return;
       }
       // allow / block：没写编号时作用于最早的一条待审批
-      const seq = parsed.seq ?? state.approver.oldestSeq();
+      const seq = parsed.seq ?? state.approver.oldestSeq(msg.openid);
       if (seq !== undefined) {
-        const ok = state.approver.confirm(seq, parsed.decision);
+        const ok = state.approver.confirm(seq, parsed.decision, msg.openid);
         const text = !ok
           ? `#${seq} 不存在或已超时`
           : parsed.decision === "allow"
@@ -1599,7 +1844,7 @@ export async function handleMessage(
         `状态: ${state.busy ? "处理中（发送 /cancel 可中断）" : state.queue.size > 0 ? "空闲，但有排队任务待派发" : "空闲"}`,
         `来源: ${describeRunOrigin(state)}`,
         `队列: ${state.queue.size} 条待执行${state.queue.size > 0 ? "（发 /queue 查看）" : ""}`,
-        `自动同意: ${state.approver.autoAllowed ? "已开启（本会话有效）" : "未开启"}`,
+        `自动同意: ${state.approver.autoAllowedFor(msg.openid) ? "已开启（本会话有效，仅当前用户）" : "未开启"}`,
         `待审批: ${state.approver.pendingCount}`,
         `自动汇报: ${describeProgressMode(state)}`,
       ];
@@ -1717,6 +1962,8 @@ async function replyTo(
     state.claimNote = null;
     text = `${note}\n${text}`;
   }
+  // 所有发往 QQ 的文本（含拼接的 note）统一脱敏（异常消息、命令输出、模型回复都可能带凭据）
+  text = redactSecrets(text);
   const fmt = format === "auto" ? replyFormat(state) : format;
   const ref = state.passiveRefs.get(openid);
   let delivered = true;
@@ -1738,8 +1985,10 @@ function handleApprovalButton(state: State, openid: string, button: ApprovalButt
   const api = state.api;
   if (!api) return false;
   if (button.d === "always") {
-    state.approver.setAutoAllow(true);
-    const n = state.approver.allowAll();
+    // 必须是对自己名下、仍有效的待审批点 always，防止过期卡片跨用户开启自动同意
+    if (!state.approver.ownsSeq(button.s, openid)) return false;
+    state.approver.setAutoAllow(true, openid);
+    const n = state.approver.allowAll(openid);
     log("[approve] 按钮开启自动同意，放行", n, "个待审批");
     void replyTo(
       api,
@@ -1754,7 +2003,7 @@ function handleApprovalButton(state: State, openid: string, button: ApprovalButt
   }
   if (button.d === "allow" || button.d === "deny") {
     const decision = button.d === "allow" ? "allow" : "block";
-    const ok = state.approver.confirm(button.s, decision);
+    const ok = state.approver.confirm(button.s, decision, openid);
     const text = !ok
       ? `#${button.s} 不存在或已超时`
       : decision === "allow"
@@ -1777,7 +2026,7 @@ function handlePickButton(pi: ExtensionAPI, state: State, openid: string, button
     void replyTo(api, state, openid, "当前有任务在跑，先发 /cancel 取消，再选择。");
     return true;
   }
-  state.picker = null;
+  // 不清 state.picker：/qq pick 异步执行时需要它；选完/过期/取消由 runBridge 清掉
   state.pickerOwner = openid;
   state.bridgeReply = (text: string, keyboard?: InlineKeyboard) => {
     void replyTo(api, state, openid, text, keyboard);
@@ -2012,7 +2261,7 @@ async function handleQueueCommand(api: QQApi, state: State, openid: string, args
     return;
   }
   if (/^(clear|reset|清空)$/i.test(sub)) {
-    const dropped = state.queue.clear();
+    const dropped = state.queue.clear(openid);
     await replyTo(
       api,
       state,
@@ -2027,7 +2276,7 @@ async function handleQueueCommand(api: QQApi, state: State, openid: string, args
       await replyTo(api, state, openid, "用法：/queue drop <编号>（编号见 /queue）");
       return;
     }
-    const removed = state.queue.remove(id);
+    const removed = state.queue.remove(id, openid);
     await replyTo(
       api,
       state,

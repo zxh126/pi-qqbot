@@ -5,6 +5,29 @@ and versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
 > Chinese changelog: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)
 
+## [2.9.0] - 2026-12-18
+
+### Added
+
+- **TUI status bar shows QQ connection state**: a persistent `QQ` indicator (normal colour when connected, dim grey while disconnected/connecting/standby) followed by the current bot name (`QQ <name>`); updated on connect, disconnect, session switch and shutdown.
+
+### Fixed
+
+- **Numbered pickers (`/tree`, `/fork`, `/resume`, `/model`) did nothing when picked**: fixed `list` not storing the new picker in state and inline-button clicks clearing the picker before dispatch, which made every selection button fail with "selection list expired". `/qq pick` now honours `commands.allowSession` / idle gating, validates numbers and ownership fail-closed, and refreshes expiry/paging metadata correctly.
+- **Approval isolation and strict-approval bypass**: session auto-allow ("always allow") and remembered tool decisions are now isolated per QQ openid; approval buttons/text actions verify the requester owns the pending approval; `files.forceApproval` strict approvals can no longer be released by `allowAll`/auto-allow/late buttons; expired cards cannot turn on auto-allow across users or terminate other users' requests.
+- **`/cancel` and `/queue` authorization**: only the user who started a running task can cancel it (fail-closed when `currentOpenid` is missing); `/queue clear` and `/queue drop` only touch the requester's own jobs.
+- **Concurrency and state races**: QQ message handling is serialized, while control messages (cancel/approval/queue/picker) use a separate priority queue so they never sit behind slow attachment downloads or long network timeouts; the cancel watchdog now uses `ctx.isIdle()` to confirm the old run really ended before releasing busy, preventing a late `agent_settled` from wiping out the next task's state.
+- **Fail-closed configuration validation**: malformed JSON, wrong top-level/section types or invalid `allowlist` entries now surface an error and refuse to start instead of silently using insecure defaults (empty allowlist, force-approval off); booleans/numbers are parsed strictly with sane upper bounds and NaN protection.
+- **Attachment download security**: HTTPS is required; redirects are followed manually with per-hop validation; the bot credential is only sent on 401/403 retry for trusted QQ domains over HTTPS, so malicious URLs or 302 redirects cannot steal it.
+- **Gateway and credential robustness**: no connection is opened if `stop()` happened while the gateway URL was being fetched; late events/sends from old WebSockets cannot disturb a new connection; cleanup keeps a noop error listener to avoid unhandled errors; Auth token single-flight is generation-aware so stale in-flight results cannot refill the cache after `invalidate`, and missing `expires_in` falls back to a safe default.
+- **REST send robustness**: `msg_seq` counters use LRU eviction instead of clearing active counters; rollback never writes 0; `Retry-After` is clamped and invalid values fall back safely; response bodies are discarded before retries; interaction ACK has a 3-second total budget.
+- **Redaction and logging**: high-entropy scanning is linear to avoid regex stalls; deep redaction handles circular references and tightens sensitive-key matching so `keyboard`/`author` are not masked; QQ-bound text is redacted after prepending the claim note; log serialization no longer throws.
+- **Lock and cleanup**: removed a dead branch in claim retry and caught `onClaim` errors; attachment temp directories are now swept hourly in long-running processes (retention/maxFiles enforced).
+
+### Tests
+
+- Added regressions for strict/ownership approval isolation, invalid-config startup refusal, trusted attachment hosts and redirects, `/qq` gating, picker ownership, `/queue` ownership, etc.; full `npm test` green across all 24 files.
+
 ## [2.8.2] - 2026-12-18
 
 ### Added

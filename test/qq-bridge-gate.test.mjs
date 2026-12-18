@@ -148,6 +148,23 @@ test("/qq session 不要求空闲，忙碌时也放行", async () => {
 	);
 });
 
+test("/qq pick 同样受 allowSession 门禁，忙碌时被 needsIdle 拦住", async () => {
+	const denied = env({ cfg: { allowSession: false } });
+	assert.equal(await routeSlash(denied.deps, "/qq pick 1"), "handled");
+	assert.deepEqual(denied.dispatched(), []);
+
+	const busy = env({ busy: true });
+	assert.equal(await routeSlash(busy.deps, "/qq pick 1"), "handled");
+	assert.deepEqual(busy.dispatched(), []);
+});
+
+test("/qq sendfile 缺少参数时不派发", async () => {
+	const { deps, dispatched, replies } = env({ cfg: { allowSession: false } });
+	assert.equal(await routeSlash(deps, "/qq sendfile"), "handled");
+	assert.deepEqual(dispatched(), []);
+	assert.match(replies()[0], /需要参数/);
+});
+
 // ---------------------------------------------------------------------------
 // 回执语义：自毁类先回执，其余交给 /qq 自己回
 // ---------------------------------------------------------------------------

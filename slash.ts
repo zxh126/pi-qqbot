@@ -144,6 +144,13 @@ update: { sub: "update", needsIdle: true, hint: "在线更新 pi-qqbot 并重载
 export function bridgeGate(args: string): { name: string; takeover: Takeover } | undefined {
 	const lower = args.trim().toLowerCase();
 	if (!lower) return undefined;
+	// `/qq pick <编号|next|prev>` 是列表选择的派发入口：同样受 allowSession/needsIdle 门禁
+	if (lower.split(/\s+/)[0] === "pick") {
+		return {
+			name: "pick",
+			takeover: { sub: "pick", needsIdle: true, hint: "从列表里按编号选择" },
+		};
+	}
 	const entries = Object.entries(TAKEOVER) as [string, Takeover][];
 	const exact = entries.find(([, item]) => item.sub.toLowerCase() === lower);
 	if (exact) return { name: exact[0], takeover: exact[1] };
@@ -288,6 +295,10 @@ export async function routeSlash(deps: RouteDeps, text: string): Promise<RouteRe
 		const shown = previewCommand(parsed.raw);
 		const gate = bridgeGate(parsed.args);
 		if (!gate) {
+			if (!deps.cfg.passthrough) {
+				await deps.reply("/qq 子命令未知（且 commands.passthrough=false，未派发）。发 /qq 查看可用子命令。");
+				return "handled";
+			}
 			deps.log("[cmd] 派发 /qq 桥接命令:", shown);
 			deps.dispatch(parsed.raw);
 			return "dispatched";
@@ -301,6 +312,11 @@ export async function routeSlash(deps: RouteDeps, text: string): Promise<RouteRe
 		}
 		if (takeover.needsIdle && deps.busy) {
 			await deps.reply(`当前有任务在跑，先发 /cancel 取消，再执行 /${builtin}。`);
+			return "handled";
+		}
+		const bridgeArgs = parsed.args.trim().split(/\s+/).slice(1).join(" ");
+		if (takeover.needsArgs && !bridgeArgs) {
+			await deps.reply(`/${builtin} 需要参数：/${builtin} <本机文件绝对路径>。`);
 			return "handled";
 		}
 		deps.log("[cmd] 派发 /qq 桥接命令:", shown, "gate=", builtin);
@@ -352,6 +368,10 @@ export async function routeSlash(deps: RouteDeps, text: string): Promise<RouteRe
 		}
 		if (takeover.needsIdle && deps.busy) {
 			await deps.reply(`当前有任务在跑，先发 /cancel 取消，再执行 /${name}。`);
+			return "handled";
+		}
+		if (takeover.needsArgs && !parsed.args.trim()) {
+			await deps.reply(`/${name} 需要参数：/${name} <本机文件绝对路径>。`);
 			return "handled";
 		}
 		const bridge = `/qq ${takeover.sub}${parsed.args ? ` ${parsed.args}` : ""}`;
@@ -816,11 +836,12 @@ export async function runBridge(
 			}
 			const items = buildPickerItems(kind, ctx);
 			if (items.length === 0) {
+				if (store) store.picker = null;
 				reply(`没有可用的${KIND_LABEL[kind]}。`);
 				return;
 			}
 			const picker: PickerState = { kind, items, openid: store?.pickerOwner ?? null, createdAt: Date.now() };
-
+			if (store) store.picker = picker;
 			reply(formatPicker(picker));
 			return;
 		}
@@ -828,6 +849,17 @@ export async function runBridge(
 			const picker = store?.picker ?? null;
 			if (!picker) {
 				reply("选择列表已失效，请重新发送命令。");
+				return;
+			}
+			if (pickerExpired(picker)) {
+				if (store) store.picker = null;
+				reply("选择列表已过期，请重新发送命令。");
+				return;
+			}
+			const actor = store?.pickerOwner ?? null;
+			// fail closed：没有发起人（旧数据/内部状态）或发起人不匹配都拒绝，不能只在两者都存在时校验
+			if (!picker.openid || !actor || picker.openid !== actor) {
+				reply("这个选择列表属于另一位用户，只有发起人可以操作。");
 				return;
 			}
 			// /model 分页翻页：/qq pick next | prev
@@ -842,22 +874,22 @@ export async function runBridge(
 					items: all.slice((page - 1) * PICKER_MAX_ITEMS, page * PICKER_MAX_ITEMS),
 					allItems: all,
 					page,
+					createdAt: Date.now(),
 				};
 				if (store) store.picker = updated;
 				reply(formatModelPage(updated), buildPickerKeyboard(updated.items));
 				return;
 			}
-			const index = Number.parseInt(first, 10);
-			if (!Number.isFinite(index)) {
-				reply("选择列表已失效，请重新发送命令。");
+			if (!/^\d{1,3}$/.test(first)) {
+				reply(`请回复列表里的编号（1-${picker.items.length}），或回复「取消」放弃。`);
 				return;
 			}
+			const index = Number(first);
 			const item = picker.items[index - 1];
 			if (!item) {
 				reply(`编号 ${first} 超出范围（1-${picker.items.length}）。`);
 				return;
 			}
-			if (store) store.picker = null;
 			// 欠费接手：清单是「provider/model」，选了就切过去
 			if (picker.kind === "model") {
 				const [provider, ...rest] = String(item.id ?? "").split("/");
@@ -871,6 +903,7 @@ export async function runBridge(
 					return;
 				}
 				const ok = await pi.setModel(found);
+				if (ok && store) store.picker = null;
 				reply(
 					ok
 						? `已切换到 ${provider}/${modelId}，直接发问题就行。`
@@ -878,6 +911,7 @@ export async function runBridge(
 				);
 				return;
 			}
+			if (store) store.picker = null;
 			if (picker.kind === "tree") {
 				reply(`正在跳转到第 ${index} 个节点…`);
 				await ctx.navigateTree(item.id);
@@ -995,8 +1029,12 @@ export async function runBridge(
 				reply(`当前会话名：${ctx.sessionManager.getSessionName?.() || "(未命名)"}`);
 				return;
 			}
-			pi.setSessionName(arg);
-			reply(`会话名已设为：${arg}`);
+			try {
+				await pi.setSessionName(arg);
+				reply(`会话名已设为：${arg}`);
+			} catch (error) {
+				reply(`设置会话名失败：${String((error as any)?.message ?? error).slice(0, 200)}`);
+			}
 			return;
 		}
 		case "model": {
@@ -1023,6 +1061,8 @@ export async function runBridge(
 				return;
 			}
 			const wanted = arg.trim().toLowerCase();
+			// 带参数直接切模型：旧的编号选择列表立即作废（多候选时会重建新的）
+			if (store) store.picker = null;
 			const fullOf = (m: any) => `${m.provider}/${m.id}`.toLowerCase();
 			const compact = (value: string) => value.replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
 			const exact = available.filter((m: any) => fullOf(m) === wanted || String(m.id).toLowerCase() === wanted);
@@ -1067,13 +1107,17 @@ export async function runBridge(
 				return;
 			}
 			const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-			const wanted = arg.toLowerCase();
+			const wanted = arg.trim().toLowerCase();
 			if (!levels.includes(wanted)) {
 				reply(`思考等级只能是：${levels.join(" / ")}`);
 				return;
 			}
-			pi.setThinkingLevel(wanted);
-			reply(`思考等级已设为 ${wanted}`);
+			try {
+				await pi.setThinkingLevel(wanted);
+				reply(`思考等级已设为 ${wanted}`);
+			} catch (error) {
+				reply(`设置思考等级失败：${String((error as any)?.message ?? error).slice(0, 200)}`);
+			}
 			return;
 		}
 		default: {

@@ -5,6 +5,29 @@
 
 > 英文版 changelog：[CHANGELOG.en.md](CHANGELOG.en.md)
 
+## [2.9.0] - 2026-12-18
+
+### Added
+
+- **TUI 状态栏显示 QQ 接入状态**：状态栏常驻显示 `QQ` 图标（已连接正常色，未连接/连接中/断开为灰色），旁边显示当前接入的 QQ bot 名称（`QQ <name>`）；接入、断开、会话切换与会话关闭时自动更新。
+
+### Fixed
+
+- **选择列表（`/tree`、`/fork`、`/resume`、`/model`）点了没反应**：修复 `list` 未把新 picker 写回状态、内联按钮点击提前清空 picker 导致所有选择按钮必然报「选择列表已失效」的问题；`/qq pick` 补齐 `commands.allowSession` / 空闲门禁，严格校验编号与归属（fail closed），过期列表与翻页元数据正确刷新。
+- **审批隔离与严格审批绕过**：自动同意（「以后都同意」）与会话内工具决策改为按 QQ openid 隔离；审批按钮/文本操作校验发起人归属；`files.forceApproval` 的 strict 审批不再被 `allowAll`/自动同意/迟到的按钮放行；过期卡片不能跨用户开启自动同意或终止他人请求。
+- **`/cancel` 与 `/queue` 越权**：运行中任务只能由发起人取消（`currentOpenid` 缺失时 fail closed）；`/queue clear` 与 `/queue drop` 只能清理自己的任务。
+- **并发与状态竞态**：QQ 消息处理串行化，取消/审批/队列/picker 等控制消息走独立高优先级队列，不再排在慢附件下载或长网络超时之后；取消 watchdog 改用 `ctx.isIdle()` 确认旧 run 真正结束才释放 busy，避免迟到的 `agent_settled` 清掉新任务状态。
+- **配置校验 fail-closed**：配置文件 JSON 损坏、顶层/节类型错误、`allowlist` 含非法元素时显式报错并拒绝启动，不再静默按默认值（空 allowlist、强制审批关闭）运行；布尔/数值配置严格解析并加上合理上限与 `NaN` 防护。
+- **附件下载安全**：强制 HTTPS；重定向改为手动逐跳校验；只在 QQ 官方域名（HTTPS）401/403 重试时携带 bot 凭据，凭证不会被恶意 URL 或 302 重定向窃取。
+- **网关与凭据健壮性**：等待网关地址期间 `stop()` 后不再建连；旧 WebSocket 迟到事件/发送不再干扰新连接；清理时保留 noop error 监听防止 unhandled error；Auth token 单飞按 generation 隔离，`invalidate` 后旧请求不回填缓存，`expires_in` 缺失使用安全默认值。
+- **REST 发送健壮性**：`msg_seq` 计数改为 LRU 淘汰（不再清空活跃消息计数），失败回滚不再写入 0；`Retry-After` 限制合法范围并正确处理非法值；重试前取消响应体；按钮 ACK 使用 3 秒总预算。
+- **脱敏与日志**：高熵串扫描改为线性避免正则卡顿；深度脱敏支持循环引用并收紧敏感键匹配避免误伤 `keyboard`/`author`；发往 QQ 的文本统一在拼接接入提示后脱敏；日志序列化异常不再抛出。
+- **锁与清理**：抢锁重试去掉死分支并捕获 `onClaim` 异常；附件临时目录按小时周期清理（长驻进程也会执行 retention/maxFiles）。
+
+### Tests
+
+- 补充回归测试：审批 strict/归属隔离、配置非法值拒绝启动、附件受信域名与重定向、`/qq` 门禁、picker 归属、`/queue` 归属等；全套 `npm test` 24 个文件全绿。
+
 ## [2.8.2] - 2026-12-18
 
 ### Added

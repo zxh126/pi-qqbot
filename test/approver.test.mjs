@@ -110,6 +110,21 @@ test("审批提示最多两行，strict 版不提「以后都同意」", () => {
   a.terminateAll();
 });
 
+test("strict 审批不吃 allowAll；审批只能由发起人处理", () => {
+  const a = approver();
+  const strict = a.register("发送文件", undefined, { strict: true, openid: "u1" });
+  const normal = a.register("bash ls", undefined, { openid: "u1" });
+  // u2 不能批准/放行 u1 的请求
+  assert.equal(a.confirm(normal.seq, "allow", "u2"), false);
+  assert.equal(a.allowAll("u2"), 0);
+  // allowAll 只放行非 strict
+  assert.equal(a.allowAll("u1"), 1);
+  assert.equal(a.pendingCount, 1);
+  assert.equal(a.isStrict(strict.seq), true);
+  assert.equal(a.confirm(strict.seq, "allow", "u1"), true);
+  assert.equal(a.pendingCount, 0);
+});
+
 // ---------------------------------------------------------------------------
 
 let failedCount = 0;

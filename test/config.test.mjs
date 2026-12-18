@@ -228,6 +228,39 @@ test("PI_QQBOT_PROGRESS_MS 仍能覆盖 push 间隔；pinnedAccountName 读 PI_Q
 	clearEnv();
 });
 
+test("配置 JSON 损坏 → 报错并拒绝启动（不静默用默认值）", () => {
+	clearEnv();
+	fs.writeFileSync(configPath, "{ bad json", "utf8");
+	process.env.PI_QQBOT_APPID = "env-id";
+	process.env.PI_QQBOT_APPSECRET = "env-secret";
+	const { accounts, errors } = mod.loadAccounts();
+	assert.equal(accounts.length, 0);
+	assert.equal(errors.length, 1);
+	assert.match(errors[0], /JSON/);
+	clearEnv();
+});
+
+test("非法 allowlist 跳过该账号；NaN/非法数值回退默认值", () => {
+	clearEnv();
+	write({ qqbots: [{ name: "bad", appId: "1", appSecret: "x", allowlist: "u1" }] });
+	let r = mod.loadAccounts();
+	assert.equal(r.accounts.length, 0);
+	assert.match(r.errors[0], /allowlist/);
+
+	write({
+		attachments: { maxBytes: "abc" },
+		files: { maxBytes: NaN },
+		qqbots: [{ name: "ok", appId: "2", appSecret: "y", allowlist: ["u1"] }],
+	});
+	r = mod.loadAccounts();
+	assert.equal(r.accounts.length, 1);
+	const cfg = r.accounts[0].config;
+	assert.ok(Number.isFinite(cfg.attachments.maxBytes) && cfg.attachments.maxBytes > 0);
+	assert.ok(Number.isFinite(cfg.files.maxBytes) && cfg.files.maxBytes > 0);
+	assert.deepEqual(cfg.allowlist, ["u1"]);
+	assert.deepEqual(r.errors, []);
+});
+
 // ---------------------------------------------------------------------------
 
 let failed = 0;

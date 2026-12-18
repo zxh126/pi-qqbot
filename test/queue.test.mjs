@@ -349,7 +349,7 @@ test("取消时把待审批一并终止", async () => {
   const { state } = env;
   await env.say("长任务");
   await env.pi.emit("agent_start", { type: "agent_start" }, env.ctx);
-  const pending = state.approver.register("bash: echo hi", () => {});
+  const pending = state.approver.register("bash: echo hi", () => {}, { openid: "user-1" });
   assert.equal(state.approver.pendingCount, 1);
   await env.say("/cancel");
   assert.match(env.lastReply(), /并终止了 1 个待审批请求/);

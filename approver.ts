@@ -21,6 +21,10 @@ interface PendingApproval {
   summary: string;
   timer: ReturnType<typeof setTimeout>;
   resolve: (decision: ApproveDecision) => void;
+  /** 每次都要单独确认（files.forceApproval）：不吃「以后都同意」/自动同意 */
+  strict: boolean;
+  /** 发起该工具调用的 QQ 用户：只有本人能批准/拒绝/终止 */
+  openid: string | null;
 }
 
 /**
@@ -53,17 +57,30 @@ function normalizeReply(text: string): string {
 export class Approver {
   private pending = new Map<number, PendingApproval>();
   private rememberMap = new Map<string, ApproveDecision>();
+  private autoAllowGlobal = false;
+  private autoAllowUsers = new Set<string>();
   private nextSeq = 1;
-  private autoAllow = false;
   private timeoutMs: number;
 
   constructor(timeoutMs: number) {
     this.timeoutMs = timeoutMs;
   }
 
-  /** 会话级自动同意是否开启 */
+  /** 会话级自动同意是否开启（含任意用户的开关，仅用于状态展示/兼容） */
   get autoAllowed(): boolean {
-    return this.autoAllow;
+    return this.autoAllowGlobal || this.autoAllowUsers.size > 0;
+  }
+
+  /** 指定用户是否开启了自动同意 */
+  autoAllowedFor(byOpenid?: string): boolean {
+    if (this.autoAllowGlobal) return true;
+    return !!byOpenid && this.autoAllowUsers.has(byOpenid);
+  }
+
+  /** 指定用户能否操作这条待审批 */
+  ownsSeq(seq: number, byOpenid?: string): boolean {
+    const item = this.pending.get(seq);
+    return !!item && this.owns(item, byOpenid);
   }
 
   /** 待审批请求数量 */
@@ -71,14 +88,23 @@ export class Approver {
     return this.pending.size;
   }
 
-  /** 会话内是否已记住某工具的决策 */
-  isRemembered(toolName: string): ApproveDecision | undefined {
-    return this.rememberMap.get(toolName);
+  /** 会话内是否已记住某工具的决策（按用户隔离） */
+  isRemembered(toolName: string, byOpenid?: string): ApproveDecision | undefined {
+    if (byOpenid) return this.rememberMap.get(`${byOpenid}\0${toolName}`);
+    const direct = this.rememberMap.get(toolName);
+    if (direct) return direct;
+    // 兼容未传 openid 的调用（旧测试/内部）：取任意用户对该工具的记忆；运行时总会传 openid
+    const suffix = `\0${toolName}`;
+    for (const [key, decision] of this.rememberMap) {
+      if (key.endsWith(suffix)) return decision;
+    }
+    return undefined;
   }
 
   register(
     summary: string,
     onTimeout?: () => void,
+    meta: { strict?: boolean; openid?: string | null } = {},
   ): { seq: number; done: Promise<ApproveDecision> } {
     const seq = this.nextSeq++;
     const done = new Promise<ApproveDecision>((resolve) => {
@@ -87,9 +113,27 @@ export class Approver {
         resolve("timeout");
         onTimeout?.();
       }, this.timeoutMs);
-      this.pending.set(seq, { summary, timer, resolve });
+      (timer as any).unref?.();
+      this.pending.set(seq, {
+        summary,
+        timer,
+        resolve,
+        strict: meta.strict === true,
+        openid: meta.openid ?? null,
+      });
     });
     return { seq, done };
+  }
+
+  /** 该待审批是否强制逐条确认 */
+  isStrict(seq: number): boolean {
+    return this.pending.get(seq)?.strict === true;
+  }
+
+  /** 该待审批是否属于指定用户（外部操作必须按发起人 fail-closed） */
+  private owns(item: PendingApproval, byOpenid?: string): boolean {
+    if (!byOpenid) return true; // 内部调用（未给操作者）：不限制
+    return !!item.openid && item.openid === byOpenid;
   }
 
   /**
@@ -98,16 +142,18 @@ export class Approver {
    */
   render(seq: number, opts: { strict?: boolean } = {}): string {
     const item = this.pending.get(seq);
-    const hint = opts.strict
+    const strict = opts.strict ?? item?.strict === true;
+    const hint = strict
       ? `点下方按钮，或回「同意 ${seq}」/「拒绝 ${seq}」，需单独确认。`
       : `点下方按钮，或回「同意 ${seq}」/「拒绝 ${seq}」；想全部放行回「以后都同意」。`;
     return [`[审批 #${seq}] ${item?.summary ?? ""}`, hint].join("\n");
   }
 
-  /** 最早（编号最小）的待审批请求 */
-  oldestSeq(): number | undefined {
+  /** 最早（编号最小）的待审批请求；给了操作者时只在自己有权处理的范围内找 */
+  oldestSeq(byOpenid?: string): number | undefined {
     let oldest: number | undefined;
-    for (const seq of this.pending.keys()) {
+    for (const [seq, item] of this.pending) {
+      if (!this.owns(item, byOpenid)) continue;
       if (oldest === undefined || seq < oldest) oldest = seq;
     }
     return oldest;
@@ -127,43 +173,60 @@ export class Approver {
     return { decision: allow ? "allow" : "block", seq: m[2] ? Number(m[2]) : undefined };
   }
 
-  confirm(seq: number, decision: ApproveDecision): boolean {
+  confirm(seq: number, decision: ApproveDecision, byOpenid?: string): boolean {
     const item = this.pending.get(seq);
     if (!item) return false;
+    if (!this.owns(item, byOpenid)) return false;
     clearTimeout(item.timer);
     this.pending.delete(seq);
     item.resolve(decision);
     return true;
   }
 
-  /** 放行所有待审批请求（开启自动同意时用） */
-  allowAll(): number {
-    return this.resolveAll("allow");
+  /**
+   * 放行所有可自动放行的待审批请求（开启自动同意时用）。
+   * strict（外发文件强制逐条确认）永远不在这里放行，必须单独同意。
+   */
+  allowAll(byOpenid?: string): number {
+    return this.resolveAll("allow", { skipStrict: true, byOpenid });
   }
 
-  /** 终止所有待审批请求（「停止」） */
-  terminateAll(): number {
-    return this.resolveAll("terminate");
+  /** 终止待审批请求（「停止」）；给了操作者时只终止其本人名下的 */
+  terminateAll(byOpenid?: string): number {
+    return this.resolveAll("terminate", { byOpenid });
   }
 
-  /** 开启/关闭会话级自动同意 */
-  setAutoAllow(on: boolean): void {
-    this.autoAllow = on;
+  /** 开启/关闭会话级自动同意；给了 byOpenid 只影响该用户 */
+  setAutoAllow(on: boolean, byOpenid?: string): void {
+    if (!byOpenid) {
+      this.autoAllowGlobal = on;
+      if (!on) this.autoAllowUsers.clear();
+      return;
+    }
+    if (on) this.autoAllowUsers.add(byOpenid);
+    else this.autoAllowUsers.delete(byOpenid);
   }
 
-  remember(toolName: string, decision: ApproveDecision) {
-    this.rememberMap.set(toolName, decision);
+  remember(toolName: string, decision: ApproveDecision, byOpenid?: string) {
+    const key = byOpenid ? `${byOpenid}\0${toolName}` : toolName;
+    this.rememberMap.set(key, decision);
   }
 
   /** 清空会话状态（remember 记忆 + 自动同意开关） */
   reset() {
     this.rememberMap.clear();
-    this.autoAllow = false;
+    this.autoAllowGlobal = false;
+    this.autoAllowUsers.clear();
   }
 
-  private resolveAll(decision: ApproveDecision): number {
+  private resolveAll(
+    decision: ApproveDecision,
+    opts: { skipStrict?: boolean; byOpenid?: string } = {},
+  ): number {
     let count = 0;
     for (const [seq, item] of [...this.pending]) {
+      if (opts.skipStrict && item.strict) continue;
+      if (!this.owns(item, opts.byOpenid)) continue;
       clearTimeout(item.timer);
       this.pending.delete(seq);
       item.resolve(decision);

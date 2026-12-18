@@ -177,7 +177,7 @@ test("审批按钮「允许一次」settle pending 并返回命中", async () =>
   const state = createInitialState();
   state.cfg = minimalCfg;
   state.api = fakeApi();
-  const { seq, done } = state.approver.register("bash ls");
+  const { seq, done } = state.approver.register("bash ls", undefined, { openid: "u1" });
   const matched = handleInteraction(fakePi(), state, click({ t: "approval", d: "allow", s: seq }));
   assert.equal(matched, true);
   assert.equal(await done, "allow");
@@ -187,7 +187,7 @@ test("审批按钮「拒绝」settle 为 block", async () => {
   const state = createInitialState();
   state.cfg = minimalCfg;
   state.api = fakeApi();
-  const { seq, done } = state.approver.register("write file");
+  const { seq, done } = state.approver.register("write file", undefined, { openid: "u1" });
   const matched = handleInteraction(fakePi(), state, click({ t: "approval", d: "deny", s: seq }));
   assert.equal(matched, true);
   assert.equal(await done, "block");
@@ -197,8 +197,8 @@ test("审批按钮「以后都同意」放行全部并开启自动同意", async
   const state = createInitialState();
   state.cfg = minimalCfg;
   state.api = fakeApi();
-  const a = state.approver.register("bash a");
-  const b = state.approver.register("bash b");
+  const a = state.approver.register("bash a", undefined, { openid: "u1" });
+  const b = state.approver.register("bash b", undefined, { openid: "u1" });
   const matched = handleInteraction(fakePi(), state, click({ t: "approval", d: "always", s: a.seq }));
   assert.equal(matched, true);
   assert.equal(await a.done, "allow");
@@ -210,7 +210,7 @@ test("过期/已 settle 的审批卡片点击：未命中（ACK 重复操作）"
   const state = createInitialState();
   state.cfg = minimalCfg;
   state.api = fakeApi();
-  const { seq, done } = state.approver.register("bash x");
+  const { seq, done } = state.approver.register("bash x", undefined, { openid: "u1" });
   handleInteraction(fakePi(), state, click({ t: "approval", d: "allow", s: seq }));
   await done;
   const again = handleInteraction(fakePi(), state, click({ t: "approval", d: "allow", s: seq }));
@@ -221,14 +221,14 @@ test("白名单外的点击者：未命中", () => {
   const state = createInitialState();
   state.cfg = { allowlist: ["u2"], markdownReply: true };
   state.api = fakeApi();
-  const { seq } = state.approver.register("bash y");
+  const { seq } = state.approver.register("bash y", undefined, { openid: "u1" });
   const matched = handleInteraction(fakePi(), state, click({ t: "approval", d: "allow", s: seq }, "u1"));
   assert.equal(matched, false);
   assert.equal(state.approver.pendingCount, 1);
   state.approver.terminateAll(); // 清掉审批定时器，避免进程被 10 分钟超时挂住
 });
 
-test("选择按钮：命中后派发 /qq pick 并清空 picker", async () => {
+test("选择按钮：命中后派发 /qq pick，picker 保留给异步 bridge 消费", async () => {
   const state = createInitialState();
   state.cfg = minimalCfg;
   state.api = fakeApi();
@@ -242,7 +242,8 @@ test("选择按钮：命中后派发 /qq pick 并清空 picker", async () => {
   const matched = handleInteraction(pi, state, click({ t: "pick", i: 2 }));
   assert.equal(matched, true);
   assert.deepEqual(pi.sent, ["/qq pick 2"]);
-  assert.equal(state.picker, null);
+  // 修复 #2：不能提前清空 picker，否则稍后执行的 /qq pick 必然报「已失效」
+  assert.ok(state.picker, "picker 应保留到 /qq pick 真正消费");
   assert.equal(state.pickerOwner, "u1");
 });
 

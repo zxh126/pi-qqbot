@@ -104,17 +104,28 @@ export class MessageQueue {
 		this.jobs.unshift(job);
 	}
 
-	/** 按编号删除一条 */
-	remove(id: number): QueuedJob | undefined {
-		const index = this.jobs.findIndex((job) => job.id === id);
+	/** 按编号删除一条；给了 openid 时只能删自己的任务 */
+	remove(id: number, openid?: string): QueuedJob | undefined {
+		const index = this.jobs.findIndex((job) => job.id === id && (!openid || job.openid === openid));
 		if (index === -1) return undefined;
 		return this.jobs.splice(index, 1)[0];
 	}
 
-	/** 清空并返回被清掉的任务 */
-	clear(): QueuedJob[] {
-		const dropped = this.jobs;
-		this.jobs = [];
+	/** 清空并返回被清掉的任务；给了 openid 时只清该用户自己的 */
+	clear(openid?: string): QueuedJob[] {
+		if (!openid) {
+			const dropped = this.jobs;
+			this.jobs = [];
+			return dropped;
+		}
+		const dropped: QueuedJob[] = [];
+		this.jobs = this.jobs.filter((job) => {
+			if (job.openid === openid) {
+				dropped.push(job);
+				return false;
+			}
+			return true;
+		});
 		return dropped;
 	}
 }

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import lockfile from "proper-lockfile";
 import { LOCK_PATH, OWNER_PATH } from "./constants";
+import { log } from "./logger";
 
 const LOCK_RETRY_MS = 5000; // 待命实例抢锁间隔
 const LOCK_STALE_MS = 30000; // 锁文件超过 30 秒无心跳视为僵尸锁
@@ -225,21 +226,38 @@ export function startClaimRetry(
 ): () => void {
   let attempts = 0;
   let stopped = false;
+  let inFlight = false;
+  let claimed = false;
   const claimOnce = options.claimOnce ?? claimAny;
   const timer = setInterval(async () => {
-    if (stopped) return;
+    if (stopped || inFlight || claimed) return;
+    inFlight = true;
     attempts += 1;
-    const result = await claimOnce(getCandidates(), { preferredAppId: options.preferredAppId });
+    let result: ClaimResult;
+    try {
+      result = await claimOnce(getCandidates(), { preferredAppId: options.preferredAppId });
+    } catch {
+      inFlight = false;
+      return;
+    }
+    inFlight = false;
     // await 期间可能已经 stop()（session_shutdown / 会话替换 / 进程退出）：此时绝不能
     // 再 onClaim 开网关，否则死实例会顶替新实例接管 QQ，之后拿旧 pi 派发消息直接抛
     // "This extension ctx is stale after session replacement or reload"。抢到的锁得还回去。
-    if (stopped) {
+    if (stopped || claimed) {
       await result.claim?.release().catch(() => {});
       return;
     }
     if (result.claim) {
+      claimed = true;
       clearInterval(timer);
-      onClaim(result.claim);
+      try {
+        await Promise.resolve(onClaim(result.claim)).catch((error) => {
+          log("[lock] onClaim 回调异常:", String((error as any)?.message ?? error));
+        });
+      } catch (error) {
+        log("[lock] onClaim 回调异常:", String((error as any)?.message ?? error));
+      }
       return;
     }
     if (options.maxAttempts !== undefined && attempts >= options.maxAttempts) clearInterval(timer);

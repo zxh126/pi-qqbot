@@ -298,24 +298,88 @@ async function readLimitedBody(res: Response, maxBytes: number): Promise<Buffer>
   return Buffer.concat(chunks);
 }
 
+/** 只对 QQ 官方附件域名出示 bot 凭据，避免恶意/被篡改的 URL 骗取 access_token */
+function isTrustedAttachmentHost(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    const trusted = ["qq.com", "qq.com.cn", "qpic.cn", "gtimg.com"];
+    return trusted.some((domain) => host === domain || host.endsWith(`.${domain}`));
+  } catch {
+    return false;
+  }
+}
+
+const MAX_ATTACHMENT_REDIRECTS = 5;
+
+/** 丢弃不需要的响应体，避免连接/流悬挂 */
+async function discardResponse(res: Response): Promise<void> {
+  try {
+    const body: any = (res as any).body;
+    if (body && typeof body.cancel === "function") await body.cancel();
+    else if (typeof (res as any).text === "function") await (res as any).text().catch?.(() => {});
+  } catch {
+    /* ignore */
+  }
+}
+
 async function download(a: IncomingAttachment, opts: SaveAttachmentsOptions): Promise<Buffer> {
   const maxBytes = Math.max(1024, Number(opts.maxBytes ?? DEFAULT_ATTACHMENT_MAX_BYTES));
   const timeoutMs = Math.max(1000, Number(opts.timeoutMs ?? ATTACHMENT_TIMEOUT_MS));
   const fetchFn = opts.fetchFn ?? fetch;
-  const url = String(a.url ?? "").trim();
+  let url = String(a.url ?? "").trim();
   if (!url) throw new Error("没有下载地址");
 
   const attempt = async (authorization: string | null): Promise<Response | null> => {
-    const headers: Record<string, string> = {};
-    if (authorization) headers.Authorization = authorization;
-    const res = await fetchFn(url, { headers, redirect: "follow", signal: timeoutSignal(timeoutMs) });
-    if (!authorization && (res.status === 401 || res.status === 403)) return null; // 交给带凭据的重试
-    if (!res.ok) throw new Error(`下载失败 HTTP ${res.status}`);
-    return res;
+    let current = url;
+    for (let hop = 0; hop <= MAX_ATTACHMENT_REDIRECTS; hop++) {
+      let parsed: URL;
+      try {
+        parsed = new URL(current);
+      } catch {
+        throw new Error("下载地址非法");
+      }
+      if (parsed.protocol !== "https:") throw new Error("下载地址必须是 https");
+      if (authorization && !isTrustedAttachmentHost(current)) {
+        throw new Error("下载重定向到了不受信任的域名，已中止（未发送凭据）");
+      }
+      const headers: Record<string, string> = {};
+      if (authorization) headers.Authorization = authorization;
+      // 手动跟随重定向：每一跳都重新校验协议与（带凭据时的）域名，避免 Token 被 302 带走
+      const res = await fetchFn(current, { headers, redirect: "manual", signal: timeoutSignal(timeoutMs) });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers?.get?.("location") ?? null;
+        await discardResponse(res);
+        if (!location) throw new Error(`下载失败 HTTP ${res.status}（缺少重定向地址）`);
+        if (hop === MAX_ATTACHMENT_REDIRECTS) throw new Error("下载重定向次数过多");
+        let next: URL;
+        try {
+          next = new URL(location, current);
+        } catch {
+          throw new Error("下载重定向地址非法");
+        }
+        current = next.toString();
+        continue;
+      }
+      if (!authorization && (res.status === 401 || res.status === 403)) {
+        await discardResponse(res);
+        return null; // 交给带凭据的重试
+      }
+      if (!res.ok) {
+        await discardResponse(res);
+        throw new Error(`下载失败 HTTP ${res.status}`);
+      }
+      return res;
+    }
+    throw new Error("下载重定向次数过多");
   };
 
   let res = await attempt(null);
   if (res === null) {
+    if (!isTrustedAttachmentHost(url)) {
+      throw new Error("下载失败 HTTP 401/403（附件域名不受信任，未发送凭据重试）");
+    }
     const auth = opts.credential ? await opts.credential().catch(() => "") : "";
     if (!auth) throw new Error("下载失败 HTTP 401/403（没有可用凭据重试）");
     res = await attempt(`QQBot ${auth}`);

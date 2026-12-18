@@ -167,9 +167,10 @@ test("编号选择 tree/fork 走的是 pick 分支，也不能抛", async () => 
   env.state.picker = {
     kind: "tree",
     items: [{ id: "entry-1", label: "第 1 个节点" }],
-    openid: null,
+    openid: "u1",
     createdAt: Date.now(),
   };
+  env.state.pickerOwner = "u1";
   await env.handler("pick 1", ctx); // pick 不在 REPLACES_RUNTIME 里，靠 syncModelFromCtx 的 try/catch
   assert.equal(ctx.stale, true, "navigateTree 之后 ctx 应已 stale");
   assert.match(env.replies.at(-1), /正在跳转/);
