@@ -247,7 +247,7 @@ QQ run 还在跑时插话不处理（那时不会开新的 run）。`/status` �
 | `/compact [指令]` | 压缩上下文 | `commands.allowSession` |
 | `/session` | 会话 id / cwd / 模型 / 思考等级 / 上下文用量 | `commands.allowSession` |
 | `/name [名字]` | 查看或设置会话名 | `commands.allowSession` |
-| `/model [provider/model]` | 列出可用模型或切换 | `commands.allowSession` |
+| `/model [provider/model]` | 列出可用模型（一行一个编号，超过 10 个分页）或切换；支持模糊匹配（`/model glm53`、`/model deepseek flash`） | `commands.allowSession` |
 | `/thinking [等级]` | 查看或设置思考等级 | `commands.allowSession` |
 | `/tree` | 列出会话树上的分支点（编号），回编号或点按钮即跳转 | `commands.allowSession` |
 | `/fork` | 列出之前的用户消息（编号），回编号或点按钮即从该处分叉 | `commands.allowSession` |
@@ -287,6 +287,9 @@ custom entry 类型名，以及它写在 `~/.pi/agent/` 下的两个配置文件
   （见 [忙碌时的队列](#忙碌时的队列)）；自己管理 LLM 交互的扩展命令仍然立即执行。
 - 选择型命令（`/tree`、`/fork`、`/resume`）会回一个最多 10 项的编号列表（`markdownReply` 开启时附带点选按钮），只对该用户有效、10 分钟内有效；
   该用户下一条「纯数字」消息即执行选择，其它内容（或「取消」）则放弃。没有待选列表时，数字就是普通对话。
+- `/model` 不带参数时列出**全部**可用模型（`1. provider/id` 一行一个），每页最多 10 个：超过一页时回复「下一页」/
+  「上一页」（也认 `next` / `prev`）翻页，再回复当前页的编号切换。模糊匹配（忽略 `-`/`.`/`/` 等分隔符，多个关键字按 AND 匹配）
+  唯一命中直接切换，命中多个时同样分页列出候选并提示总数。
 - `/reload` 默认关闭：它会重启 bot，如果新代码加载失败，bot 会一直哑着，只能在主机上救。
   置 `commands.allowReload: true` 才启用。
 - 直接发桥接命令（`/qq reload`、`/qq quit`、`/qq new`、`/qq list fork` …）走**同一套门禁**：子命令会先

@@ -262,7 +262,7 @@ Any message that starts with `/` is routed before it can become a chat prompt:
 | `/compact [instructions]` | compacts the context | `commands.allowSession` |
 | `/session` | session id / cwd / model / thinking level / context usage | `commands.allowSession` |
 | `/name [name]` | get or set the session name | `commands.allowSession` |
-| `/model [provider/model]` | list available models or switch | `commands.allowSession` |
+| `/model [provider/model]` | list available models (one numbered line each; paged beyond 10) or switch; supports fuzzy matching (`/model glm53`, `/model deepseek flash`) | `commands.allowSession` |
 | `/thinking [level]` | get or set the thinking level | `commands.allowSession` |
 | `/tree` | list branch points (numbered), answer with a number or tap the button to jump there | `commands.allowSession` |
 | `/fork` | list earlier user messages (numbered), answer with a number or tap the button to fork from it | `commands.allowSession` |
@@ -309,6 +309,11 @@ Guards:
 - Selection commands (`/tree`, `/fork`, `/resume`) answer with a numbered list of at most 10 entries (with tap-to-select buttons when `markdownReply` is on), scoped to
   the user who asked and valid for 10 minutes. The next bare number from that user executes the choice; anything
   else (or 「取消」) abandons it. A number without a pending list is ordinary chat.
+- A bare `/model` lists **all** available models (`1. provider/id`, strictly one per line), at most 10 per
+  page: when there is more than one page, reply 「下一页」 / 「上一页」 (`next` / `prev` also work) to flip pages,
+  then reply with the number on the current page to switch. Fuzzy matching ignores separators (`-`, `.`, `/`)
+  and treats multiple keywords as AND; a single hit switches immediately, multiple hits list the candidates
+  (paged the same way) with the total count, and no hit points you at `/model`.
 - `/reload` is off by default: it restarts the bot, and if the new code fails to load the bot stays
   down until someone fixes it on the host. Turn it on with `commands.allowReload: true`.
 - Sending the bridge command yourself (`/qq reload`, `/qq quit`, `/qq new`, `/qq list fork`, …) hits the

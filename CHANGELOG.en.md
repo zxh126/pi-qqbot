@@ -5,6 +5,24 @@ and versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
 > Chinese changelog: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)
 
+## [2.8.2] - 2026-12-18
+
+### Added
+
+- **`/model` fuzzy matching**: `/model glm53` (separators such as `-`, `.`, `/` are ignored) and
+  `/model deepseek flash` (all keywords must match) are resolved against the available models. A single hit
+  switches immediately, multiple hits list the candidates for a numbered pick, and no hit points you at `/model`.
+- **`/model` paged picker**: a bare `/model` now lists **all** available models, strictly one numbered line
+  each (`1. provider/id`), at most 10 per page. When there is more than one page, reply 「下一页」 / 「上一页」
+  (`next` / `prev` also work) to flip pages, then reply with the number on the current page to switch.
+  A fuzzy match with many candidates is paged the same way and shows the total count.
+
+### Tests
+
+- New `test/model-fuzzy.test.mjs` (8 cases): one-number-per-line listing, exact match, separator-insensitive
+  fuzzy match, multi-candidate pick, paging beyond 10 models and picking by page-local number, paged fuzzy
+  matches, and no match. Full `npm test` green across all 24 files.
+
 ## [2.8.1] - 2026-11-29
 
 ### Fixed

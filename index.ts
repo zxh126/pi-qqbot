@@ -1398,6 +1398,26 @@ export async function handleMessage(
           pi.sendUserMessage(`/qq pick ${index}`, { expandPromptTemplates: true });
           return;
         }
+        // 模型分页：回复「下一页 / 上一页」翻页
+        const navRaw = msg.content.trim().toLowerCase();
+        const nav = /^(下一页|下页|更多|next)$/.test(navRaw)
+          ? "next"
+          : /^(上一页|上页|prev|previous)$/.test(navRaw)
+            ? "prev"
+            : null;
+        if (nav && state.picker.allItems) {
+          if (state.busy) {
+            await replyTo(api, state, msg.openid, "当前有任务在跑，先发 /cancel 取消，再翻页。");
+            return;
+          }
+          state.pickerOwner = msg.openid;
+          state.bridgeReply = (text: string, keyboard?: InlineKeyboard) => {
+            void replyTo(api, state, msg.openid, text, keyboard);
+          };
+          log("[cmd] 选择翻页", nav, "kind=", state.picker.kind);
+          pi.sendUserMessage(`/qq pick ${nav}`, { expandPromptTemplates: true });
+          return;
+        }
         if (/^(取消|算了|cancel)$/i.test(msg.content.trim())) {
           state.picker = null;
           await replyTo(api, state, msg.openid, "已放弃选择。");

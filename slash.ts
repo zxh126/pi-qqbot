@@ -402,7 +402,14 @@ export interface PickerItem {
 
 export interface PickerState {
 	kind: PickerKind;
+	/** 当前页的候选项（编号选择按这一页的序号） */
 	items: PickerItem[];
+	/** 分页列表的全部候选（items 只是其中一页） */
+	allItems?: PickerItem[];
+	/** 当前页码，从 1 起 */
+	page?: number;
+	/** 列表头部附加说明（如当前模型、匹配数量） */
+	header?: string;
 	/** only this QQ user may answer with a number */
 	openid: string | null;
 	createdAt: number;
@@ -422,7 +429,7 @@ const KIND_LABEL: Record<PickerKind, string> = {
 	tree: "会话树节点",
 	fork: "可分叉的用户消息",
 	resume: "本项目的其他会话",
-	model: "新接入服务的模型",
+	model: "模型",
 };
 
 function previewText(content: unknown): string {
@@ -500,6 +507,39 @@ function resumeItems(ctx: any): PickerItem[] {
 function buildPickerItems(kind: PickerKind, ctx: any): PickerItem[] {
 	if (kind === "resume") return resumeItems(ctx);
 	return branchItems(ctx);
+}
+
+function buildModelPicker(allItems: PickerItem[], header: string | undefined, openid: string | null): PickerState {
+	return {
+		kind: "model",
+		items: allItems.slice(0, PICKER_MAX_ITEMS),
+		allItems,
+		page: 1,
+		header,
+		openid,
+		createdAt: Date.now(),
+	};
+}
+
+/** 模型分页列表：一行一个编号，最多 PICKER_MAX_ITEMS 项 */
+function formatModelPage(picker: PickerState): string {
+	const all = picker.allItems ?? picker.items;
+	const pages = Math.max(1, Math.ceil(all.length / PICKER_MAX_ITEMS));
+	const page = Math.min(pages, Math.max(1, picker.page ?? 1));
+	const lines: string[] = [];
+	if (picker.header) lines.push(picker.header);
+	lines.push(pages > 1 ? `可选模型（共 ${all.length} 个，第 ${page}/${pages} 页）：` : `可选模型（共 ${all.length} 个）：`);
+	picker.items.forEach((item, index) => lines.push(`${index + 1}. ${item.label}`));
+	lines.push("回复编号切换模型。");
+	if (pages > 1) {
+		const nav: string[] = [];
+		if (page > 1) nav.push("上一页");
+		if (page < pages) nav.push("下一页");
+		lines.push(`回复「${nav.join(" / ")}」翻页，回复「取消」放弃（${Math.round(PICKER_TTL_MS / 60000)} 分钟内有效）。`);
+	} else {
+		lines.push(`回复「取消」放弃（${Math.round(PICKER_TTL_MS / 60000)} 分钟内有效）。`);
+	}
+	return lines.join("\n");
 }
 
 function formatPicker(picker: PickerState): string {
@@ -785,9 +825,30 @@ export async function runBridge(
 			return;
 		}
 		case "pick": {
-			const index = Number.parseInt(first, 10);
 			const picker = store?.picker ?? null;
-			if (!picker || !Number.isFinite(index)) {
+			if (!picker) {
+				reply("选择列表已失效，请重新发送命令。");
+				return;
+			}
+			// /model 分页翻页：/qq pick next | prev
+			const isNext = ["next", "下一页", "下页", "更多"].includes(first);
+			const isPrev = ["prev", "previous", "上一页", "上页"].includes(first);
+			if (picker.kind === "model" && (isNext || isPrev)) {
+				const all = picker.allItems ?? picker.items;
+				const pages = Math.max(1, Math.ceil(all.length / PICKER_MAX_ITEMS));
+				const page = Math.min(pages, Math.max(1, (picker.page ?? 1) + (isNext ? 1 : -1)));
+				const updated: PickerState = {
+					...picker,
+					items: all.slice((page - 1) * PICKER_MAX_ITEMS, page * PICKER_MAX_ITEMS),
+					allItems: all,
+					page,
+				};
+				if (store) store.picker = updated;
+				reply(formatModelPage(updated), buildPickerKeyboard(updated.items));
+				return;
+			}
+			const index = Number.parseInt(first, 10);
+			if (!Number.isFinite(index)) {
 				reply("选择列表已失效，请重新发送命令。");
 				return;
 			}
@@ -801,7 +862,10 @@ export async function runBridge(
 			if (picker.kind === "model") {
 				const [provider, ...rest] = String(item.id ?? "").split("/");
 				const modelId = rest.join("/");
-				const found = provider && modelId ? ctx.modelRegistry?.find?.(provider, modelId) : undefined;
+				const found = provider && modelId
+					? ctx.modelRegistry?.find?.(provider, modelId)
+						?? ctx.modelRegistry?.getAvailable?.().find((m: any) => m.provider === provider && m.id === modelId)
+					: undefined;
 				if (!found) {
 					reply(`模型 ${item.id ?? "?"} 已不在目录里（models.json 可能改过），发 /model 重新看看。`);
 					return;
@@ -940,26 +1004,61 @@ export async function runBridge(
 			const available = registry?.getAvailable?.() ?? [];
 			const current = ctx.model;
 			if (!arg) {
-				const names = available.slice(0, MAX_LIST).map((m: any) => `${m.provider}/${m.id}`);
-				reply(
-					[
-						`当前模型：${current ? `${current.provider}/${current.id}` : "(未设置)"}`,
-						available.length > 0
-							? `可选（${available.length}）：${names.join(", ")}${available.length > MAX_LIST ? " …" : ""}`
-							: "没有可用模型",
-					].join("\n"),
-				);
+				const currentLine = `当前模型：${current ? `${current.provider}/${current.id}` : "(未设置)"}`;
+				if (available.length === 0) {
+					reply(`${currentLine}\n没有可用模型`);
+					return;
+				}
+				const allItems: PickerItem[] = available.map((m: any) => ({
+					id: `${m.provider}/${m.id}`,
+					label: `${m.provider}/${m.id}`,
+				}));
+				if (store) {
+					const picker = buildModelPicker(allItems, currentLine, store.pickerOwner ?? null);
+					store.picker = picker;
+					reply(formatModelPage(picker), buildPickerKeyboard(picker.items));
+					return;
+				}
+				reply(formatModelPage(buildModelPicker(allItems, currentLine, null)));
 				return;
 			}
-			const wanted = arg.toLowerCase();
-			const found = available.find((m: any) => `${m.provider}/${m.id}`.toLowerCase() === wanted)
-				?? available.find((m: any) => String(m.id).toLowerCase() === wanted);
-			if (!found) {
+			const wanted = arg.trim().toLowerCase();
+			const fullOf = (m: any) => `${m.provider}/${m.id}`.toLowerCase();
+			const compact = (value: string) => value.replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
+			const exact = available.filter((m: any) => fullOf(m) === wanted || String(m.id).toLowerCase() === wanted);
+			const tokens = wanted.split(/\s+/).filter(Boolean);
+			const compactWanted = compact(wanted);
+			const fuzzy = exact.length > 0
+				? exact
+				: available.filter((m: any) => {
+					const full = fullOf(m);
+					const compactFull = compact(full);
+					return tokens.every((token) => full.includes(token))
+						|| (compactWanted.length > 0 && compactFull.includes(compactWanted));
+				});
+			if (fuzzy.length === 0) {
 				reply(`找不到模型 ${arg}。发 /model 查看可用列表。`);
 				return;
 			}
-			const ok = await pi.setModel(found);
-			reply(ok ? `模型已切换为 ${found.provider}/${found.id}` : `切换到 ${found.provider}/${found.id} 失败（缺少凭据？）`);
+			if (fuzzy.length === 1) {
+				const found = fuzzy[0];
+				const ok = await pi.setModel(found);
+				reply(ok ? `模型已切换为 ${found.provider}/${found.id}` : `切换到 ${found.provider}/${found.id} 失败（缺少凭据？）`);
+				return;
+			}
+			// 匹配到多个：列出候选（分页），等用户回编号二次选择
+			const allItems: PickerItem[] = fuzzy.map((m: any) => ({
+				id: `${m.provider}/${m.id}`,
+				label: `${m.provider}/${m.id}`,
+			}));
+			const header = `匹配到 ${fuzzy.length} 个模型：`;
+			if (store) {
+				const picker = buildModelPicker(allItems, header, store.pickerOwner ?? null);
+				store.picker = picker;
+				reply(formatModelPage(picker), buildPickerKeyboard(picker.items));
+				return;
+			}
+			reply(formatModelPage(buildModelPicker(allItems, header, null)));
 			return;
 		}
 		case "thinking": {
