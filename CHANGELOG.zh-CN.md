@@ -5,6 +5,16 @@
 
 > 英文版 changelog：[CHANGELOG.en.md](CHANGELOG.en.md)
 
+## [2.9.1] - 2026-12-19
+
+### Changed
+
+- **TUI 状态栏图标改为企鹅 emoji**：状态栏常驻图标由 `QQ` 文字改为 🐧（如 `🐧 <name>`）；已连接正常色、未连接/连接中/断开时 bot 名称置灰。
+
+### Tests
+
+- 新增 `test/status-bar.test.mjs`：验证状态栏输出使用 🐧 图标并带当前 bot 名称、未连接时走 dim 样式、会话关闭时清除状态栏。全套 `npm test` 25 个文件全绿。
+
 ## [2.9.0] - 2026-12-18
 
 ### Added

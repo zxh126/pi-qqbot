@@ -237,12 +237,12 @@ export function createInitialState(): State {
 }
 
 const QQ_STATUS_KEY = "pi-qqbot";
-// 故意用单色文字图标而不是彩色 emoji：emoji 不跟随 ANSI 前景色，无法用灰色表示未连接
-const QQ_STATUS_ICON = "QQ";
+// 企鹅 emoji 图标；emoji 不跟随 ANSI 前景色，未连接时只把 bot 名称置灰（图标保持原色）
+const QQ_STATUS_ICON = "🐧";
 
 /**
- * 状态栏：QQ 图标 + 当前接入的 bot 名称（参考 pi-keepawake 的 statusCtx/renderStatus 写法）。
- * 已连接 = 正常色，未接入/连接中/断开 = 灰色（dim）。
+ * 状态栏：企鹅图标 + 当前接入的 bot 名称（参考 pi-keepawake 的 statusCtx/renderStatus 写法）。
+ * 已连接 = 正常色；未接入/连接中/断开 = bot 名称置灰（dim；emoji 图标不跟随前景色）。
  */
 function updateQqStatus(state: State) {
   const ctx = state.statusCtx;

@@ -5,6 +5,16 @@ and versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
 > Chinese changelog: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)
 
+## [2.9.1] - 2026-12-19
+
+### Changed
+
+- **TUI status bar icon is now a penguin emoji**: the persistent status indicator changed from `QQ` to 🐧 (e.g. `🐧 <name>`); normal colour when connected, bot name dimmed while disconnected/connecting/standby.
+
+### Tests
+
+- New `test/status-bar.test.mjs`: verifies the status text uses the 🐧 icon with the current bot name, applies dim styling while disconnected, and clears the status on session shutdown. Full `npm test` green across all 25 files.
+
 ## [2.9.0] - 2026-12-18
 
 ### Added
