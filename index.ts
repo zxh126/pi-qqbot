@@ -626,11 +626,21 @@ export default function (
         return auth;
       });
 
+    // 失锁处理（锁被外部删除/被其它实例接管）：由 enterStandby 定义后赋值，
+    // 心跳检测到失锁时停网关、重新待命，绝不抛异常杀宿主。
+    let handleLockLost: ((reason: string) => void) | null = null;
+
     const applyClaim = (claim: Claim, account: QQBotAccount, auth: AuthManager) => {
       const cfg = account.config;
       state.cfg = cfg;
       state.account = { name: account.name, appId: account.appId };
       state.releaseLock = claim.release;
+      const claimRelease = claim.release;
+      claim.onLost?.((reason) => {
+        if (state.closed) return;
+        if (state.releaseLock !== claimRelease) return; // 已不是当前生效的锁
+        handleLockLost?.(reason);
+      });
       // 只有一个 bot（含 v1 旧配置）→ 继续写旧文件名，升级后日志不断线
       configureLog(accounts.length === 1 ? null : account.name);
       state.queue.setLimit(cfg.queue.max);
@@ -785,6 +795,12 @@ export default function (
           log("[lock] 实例已销毁（验凭据期间），放弃刚抢到的锁");
           return false;
         }
+        if (claim.isHeld?.() === false) {
+          // 验凭据期间锁已被外部删除/接管：不要用失效的锁开网关
+          await claim.release().catch(() => {});
+          log("[lock] 验凭据期间已失去锁，放弃刚抢到的锁");
+          return false;
+        }
         applyClaim(claim, account, auth);
         return true;
       } catch (e) {
@@ -834,6 +850,12 @@ export default function (
                 log("[lock] 实例已销毁（验凭据期间），放弃刚抢到的锁");
                 return;
               }
+              if (claim.isHeld?.() === false) {
+                await claim.release().catch(() => {});
+                log("[lock] 验凭据期间已失去锁，放弃刚抢到的锁");
+                enterStandby();
+                return;
+              }
               applyClaim(claim, account, auth);
             } catch (e) {
               await claim.release().catch(() => {});
@@ -845,6 +867,44 @@ export default function (
         },
         { preferredAppId },
       );
+    };
+
+    handleLockLost = (reason: string) => {
+      log("[lock] qqbot", `"${state.account?.name ?? "?"}"`, "失去锁：", reason, "→ 停止 QQ 网关并重新待命");
+      if (state.stopRetry) {
+        state.stopRetry();
+        state.stopRetry = null;
+      }
+      const gateway = state.gateway;
+      state.gateway = null;
+      if (gateway) {
+        try {
+          gateway.stop();
+        } catch {
+          /* ignore */
+        }
+      }
+      clearCancelTimer(state);
+      if (state.attachmentTimer) {
+        clearInterval(state.attachmentTimer);
+        state.attachmentTimer = null;
+      }
+      stopProgressTimer(state);
+      const dropped = state.queue.clear();
+      if (dropped.length > 0) log("[lock] 失锁，丢弃本实例队列任务", dropped.length, "条");
+      state.releaseLock = null;
+      state.account = null;
+      state.api = null;
+      state.cfg = null;
+      state.getToken = null;
+      state.restBase = null;
+      state.gatewayConnected = false;
+      state.claimNote = null;
+      state.currentOpenid = null;
+      state.busy = false;
+      state.dispatching = false;
+      updateQqStatus(state);
+      enterStandby();
     };
 
     if (await tryClaimOnce()) return;

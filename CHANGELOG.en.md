@@ -5,6 +5,20 @@ and versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
 > Chinese changelog: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)
 
+## [2.9.3] - 2026-12-19
+
+### Fixed
+
+- **Two instances (pi + pi-bolt) crashing after a while on lock conflicts**: replaced the `proper-lockfile` lease with a token-based lease lock (`pi-qqbot-<appId>.lock.lock/meta.json`):
+  - a lost lock now fires an `onLost` callback (stop the QQ gateway, clear state, return to standby) instead of throwing an uncaught exception from the heartbeat timer;
+  - heartbeat timeout raised from 30 s to 90 s, and a lock whose owner pid is still alive is never stolen (taken over immediately when the pid is dead, or after 10 minutes without heartbeat as a last-resort self-heal);
+  - stale takeover atomically renames the old lock directory aside before deleting it, so two standbys racing on an expired lock cannot delete a freshly created one; standby rescans add random jitter;
+  - release is compare-and-delete on the lock token and becomes a no-op after the lock was lost, so an old instance can never delete the new owner's lock.
+
+### Tests
+
+- `test/lock.test.mjs` adds 4 regression cases: external lock deletion triggers `onLost` once without throwing, release does not delete another owner's lock, a live owner is not stolen even with a stale heartbeat, and concurrent stale takeover yields exactly one winner. Full `npm test` green across all 25 files (lock tests 13/13).
+
 ## [2.9.2] - 2026-12-19
 
 ### Added

@@ -5,6 +5,20 @@
 
 > 英文版 changelog：[CHANGELOG.en.md](CHANGELOG.en.md)
 
+## [2.9.3] - 2026-12-19
+
+### Fixed
+
+- **双实例（pi + pi-bolt）运行一段时间后因锁冲突崩溃**：将 `proper-lockfile` 租约替换为带 token 的租约锁（`pi-qqbot-<appId>.lock.lock/meta.json`）：
+  - 失锁改为触发 `onLost` 回调（停止 QQ 网关、清理状态、回到待命），不再从心跳定时器抛出未捕获异常杀掉宿主；
+  - 心跳超时从 30 秒提高到 90 秒；持有者 pid 仍然存活时绝不抢占（pid 已死立即接管，存活但超过 10 分钟无心跳才作为兜底自愈）；
+  - 抢占过期锁先把旧锁目录原子改名到旁边再删除，两个待命实例同时抢也不会误删对方刚建的新锁；待命重扫加随机抖动；
+  - release 按锁 token 做 compare-and-delete，失锁后自动变 no-op，旧实例绝不可能删掉新持有者的锁。
+
+### Tests
+
+- `test/lock.test.mjs` 新增 4 个回归用例：外部删除锁目录只触发一次 `onLost` 且不抛异常、失锁后 release 不删别人的锁、持有者进程仍存活时心跳过期也不抢、死进程锁被两个待命并发抢占只有一个胜出。全套 `npm test` 25 个文件全绿（lock 用例 13/13）。
+
 ## [2.9.2] - 2026-12-19
 
 ### Added

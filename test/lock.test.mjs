@@ -14,6 +14,8 @@ import { spawn } from "node:child_process";
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-qqbot-lock-test-"));
 const agentDir = path.join(tmpHome, ".pi", "agent");
+// 本进程内 import 的 lock.ts 在设置 HOME 之前就固定了 PI_DIR（真实用户目录）
+const realAgentDir = path.join(os.homedir(), ".pi", "agent");
 fs.mkdirSync(agentDir, { recursive: true });
 
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -265,6 +267,115 @@ test("startClaimRetry：await 抢锁期间被 stop（会话替换/退出）→ �
 	await new Promise((r) => setTimeout(r, 60));
 	assert.equal(claimed, null, "stop 之后不许再 onClaim（否则死实例会拿旧 pi 接管 QQ）");
 	assert.equal(releaseCalled, 1, "抢到的锁必须还回去，不能白占");
+});
+
+test("外部删除锁目录 → onLost 触发一次、不抛异常，release 变 no-op", async () => {
+	process.env.HOME = tmpHome;
+	process.env.USERPROFILE = tmpHome;
+	const appId = "900201";
+	const accounts = [{ name: "lost", appId }];
+	// 缩短心跳/过期时间，避免测试等 10 秒
+	lockModule.__setLockTimingsForTest({ updateMs: 20, staleMs: 100, hardStaleMs: 1000 });
+	try {
+		const res = await lockModule.claimAny(accounts);
+		assert.ok(res.claim, "应抢到锁");
+		let lostCount = 0;
+		let lostReason = "";
+		res.claim.onLost((reason) => {
+			lostCount += 1;
+			lostReason = reason;
+		});
+		const lockDir = path.join(realAgentDir, `pi-qqbot-${appId}.lock.lock`);
+		fs.rmSync(lockDir, { recursive: true, force: true });
+		await wait(120);
+		assert.equal(lostCount, 1, "失锁回调应只触发一次");
+		assert.ok(lostReason.length > 0, "应带失锁原因");
+		assert.equal(res.claim.isHeld(), false, "失锁后 isHeld 必须为 false");
+		// 失锁后 release 不应再碰目录、也不应抛异常
+		await res.claim.release();
+	} finally {
+		lockModule.__setLockTimingsForTest({ updateMs: 10000, staleMs: 90000, hardStaleMs: 600000 });
+		fs.rmSync(path.join(realAgentDir, `pi-qqbot-${appId}.lock.lock`), { recursive: true, force: true });
+	}
+});
+
+test("失锁后 release 不删别人的锁（compare-and-delete）", async () => {
+	process.env.HOME = tmpHome;
+	process.env.USERPROFILE = tmpHome;
+	const appId = "900202";
+	const accounts = [{ name: "taken", appId }];
+	const res = await lockModule.claimAny(accounts);
+	assert.ok(res.claim, "应抢到锁");
+	const lockDir = path.join(realAgentDir, `pi-qqbot-${appId}.lock.lock`);
+	const metaPath = path.join(lockDir, "meta.json");
+	try {
+		// 模拟锁目录已被另一个实例重建（token 不同）
+		const now = Date.now();
+		fs.writeFileSync(
+			metaPath,
+			JSON.stringify({ token: "other-instance-token", pid: process.pid, acquiredAt: now, updatedAt: now }),
+			"utf8",
+		);
+		await res.claim.release();
+		assert.ok(fs.existsSync(lockDir), "release 绝不能删掉不属于自己的锁目录");
+		const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+		assert.equal(meta.token, "other-instance-token", "别人的锁元数据应保持原样");
+	} finally {
+		fs.rmSync(lockDir, { recursive: true, force: true });
+	}
+});
+
+test("原持有者进程仍存活时，即使心跳过期也不抢（只报 online）", async () => {
+	const appId = "900203";
+	const accounts = [{ name: "alive", appId }];
+	const holder = runWorker({ accounts, holdMs: 5000 });
+	const metaPath = path.join(agentDir, `pi-qqbot-${appId}.lock.lock`, "meta.json");
+	// 等待 worker 真正拿到锁写完 meta（避免机器忙时 900ms 不够导致 flaky）
+	let meta = null;
+	for (let i = 0; i < 60 && !meta; i += 1) {
+		try {
+			meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+		} catch {
+			await wait(100);
+		}
+	}
+	assert.ok(meta, "等待 worker 写锁 meta 超时");
+	// 把锁心跳改成 2 分钟前：已超过 stale(90s) 但持有者 pid 仍存活
+	meta.updatedAt = Date.now() - 120000;
+	fs.writeFileSync(metaPath, JSON.stringify(meta), "utf8");
+
+	const other = await runWorker({ accounts }, cwdB);
+	assert.equal(other.claim, null, "存活实例的锁不能被抢");
+	assert.deepEqual(
+		other.skipped.map((s) => s.reason),
+		["online"],
+	);
+	await holder;
+});
+
+test("死进程留下的锁：两个待命同时抢，只有一个胜出", async () => {
+	const appId = "900204";
+	const accounts = [{ name: "race", appId }];
+	const lockDir = path.join(agentDir, `pi-qqbot-${appId}.lock.lock`);
+	fs.mkdirSync(lockDir, { recursive: true });
+	const now = Date.now();
+	fs.writeFileSync(
+		path.join(lockDir, "meta.json"),
+		JSON.stringify({ token: "dead-token", pid: 999999, acquiredAt: now - 200000, updatedAt: now - 200000 }),
+		"utf8",
+	);
+
+	const [a, b] = await Promise.all([
+		runWorker({ accounts, holdMs: 1200 }, cwdA),
+		runWorker({ accounts, holdMs: 1200 }, cwdB),
+	]);
+	const claimed = [a, b].filter((r) => r.claim);
+	assert.equal(claimed.length, 1, "并发抢过期锁必须只有一个胜出，不能互相删新锁");
+	const loser = [a, b].find((r) => !r.claim);
+	assert.deepEqual(
+		loser.skipped.map((s) => s.reason),
+		["online"],
+	);
 });
 
 // ---------------------------------------------------------------------------

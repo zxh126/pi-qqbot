@@ -539,11 +539,13 @@ Semantics:
 
 ## Single-instance lock
 
-The QQ gateway keeps only one active connection per bot. The extension uses a `proper-lockfile` lock at `~/.pi/agent/pi-qqbot-<appId>.lock`:
+The QQ gateway keeps only one active connection per bot. The extension uses its own token-based lease lock at `~/.pi/agent/pi-qqbot-<appId>.lock.lock`:
 
-- the process that acquires the lock becomes the host and connects to QQ;
-- other processes stand by, retry every 5 seconds, and claim **any** bot of the list that is free;
-- when the host exits or crashes (30 second heartbeat timeout), a standby process takes over;
+- the process that acquires the lock becomes the host and connects to QQ; the lock directory holds `meta.json` (`token`, `pid`, `acquiredAt`, `updatedAt`) and is refreshed every 10 seconds;
+- other processes stand by, rescan every 5 seconds (with random jitter), and claim **any** bot of the list that is free;
+- when the host exits or crashes, a standby takes over: the lock is reclaimed immediately if the owner pid is dead (a live owner is never stolen from, even with a stale heartbeat), or after 90 seconds for legacy/lockfile-only cases (10 minutes without heartbeat as a last-resort self-heal);
+- a stale lock directory is atomically renamed aside before deletion, so two standbys racing on an expired lock can never delete a freshly created one; release is compare-and-delete on the lock token and never touches a lock that another instance owns;
+- if the lock disappears or is replaced while held, the host receives an `onLost` callback, stops its QQ gateway, clears its state and returns to standby instead of throwing an uncaught exception;
 - a host that is only rebuilding its session (`/reload`, `/new`, `/fork`, `/resume`) writes a 20 second reservation next to the lock, so nobody else grabs its bot in the gap;
 - a **closed** instance (one pi already replaced) releases the lock it may still be holding and never arms another rescan: the 5 s retry loop re-checks its stop flag **after** the claim `await` and hands the lock back, so a dying instance cannot take the bot away from the fresh one;
 - the last owner (pid + working directory) is kept in `~/.pi/agent/pi-qqbot-<appId>.owner.json` and is used to tell you that a **new process** took over, and from which directory.
