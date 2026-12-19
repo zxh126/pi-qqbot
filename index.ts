@@ -1090,6 +1090,15 @@ function isBusy(state: State): boolean {
 }
 
 /**
+ * 当前是否有 run 正在进行：
+ * - QQ 派发的 run：startJob 置 busy=true；
+ * - 本机 TUI 直接发起的 run：busy 保持 false，但 agent_start 会记下 state.ctx。
+ */
+function isRunActive(state: State): boolean {
+  return state.busy || Boolean(state.ctx);
+}
+
+/**
  * /cancel 之后 abort() 是异步的：正常路径靠 agent_settled 释放 busy 并继续队列；
  * 万一 abort 没能触发 settled（比如那一轮正好已经结束），宽限期后检查 ctx.isIdle()。
  * 仍不空闲说明旧 run 还在运行，继续等待，绝不能抢跑下一轮（否则迟到 settled 会清掉新任务状态）。
@@ -1417,7 +1426,7 @@ async function enqueueJob(
 }
 
 function formatQueue(state: State): string {
-  const lines = [`当前任务：${state.busy ? "处理中（发 /cancel 可中断）" : "空闲"}`];
+  const lines = [`当前任务：${isRunActive(state) ? "处理中（发 /cancel 可中断）" : "空闲"}`];
   const jobs = state.queue.list();
   if (jobs.length === 0) {
     lines.push("队列：空");
@@ -1443,11 +1452,12 @@ async function handleCancel(
   api: QQApi,
   openid: string,
 ): Promise<void> {
-  const running = state.busy || Boolean(state.ctx?.signal);
+  const running = isRunActive(state);
   // 取消宽限期内 currentOpenid 已清空，但发起人仍可再次取消/确认
   const runningOwner = state.cancelled ? state.cancelledBy : state.currentOpenid;
-  // 运行中的任务只允许发起人取消/终止审批；发起人缺失时同样拒绝（fail closed）
-  if (running && runningOwner !== openid) {
+  // QQ 发起的任务（runningOwner 非空）只允许发起人取消；
+  // 本机 TUI 发起的任务没有 QQ 发起人（runningOwner=null），允许 allowlist 内的 QQ 用户从远端中断。
+  if (running && runningOwner !== null && runningOwner !== openid) {
     await replyTo(api, state, openid, "当前任务由另一位用户发起，只有发起人可以取消。");
     return;
   }
@@ -1474,6 +1484,8 @@ async function handleCancel(
   state.cancelledBy = openid;
   state.replyBuffer.reset();
   state.currentOpenid = null; // 被中止的 run 不再往 QQ 发半截回复
+  // 本机 run 的 busy 原本是 false：取消宽限期内也要保持忙碌，让新消息排队而不是和收尾中的 run 撞车
+  state.busy = true;
   const ctx = state.ctx; // 保留到 watchdog 用 ctx.isIdle() 确认旧 run 结束
   try {
     ctx?.abort();
@@ -1839,16 +1851,17 @@ async function handleMessageInner(
       return;
     }
     if (cmd?.name === "status") {
+      const active = isRunActive(state);
       const lines = [
         `bot: ${state.account ? `${state.account.name} (…${state.account.appId.slice(-4)})` : "未接入"} · cwd: ${process.cwd()}`,
-        `状态: ${state.busy ? "处理中（发送 /cancel 可中断）" : state.queue.size > 0 ? "空闲，但有排队任务待派发" : "空闲"}`,
+        `状态: ${active ? "处理中（发送 /cancel 可中断）" : state.queue.size > 0 ? "空闲，但有排队任务待派发" : "空闲"}`,
         `来源: ${describeRunOrigin(state)}`,
         `队列: ${state.queue.size} 条待执行${state.queue.size > 0 ? "（发 /queue 查看）" : ""}`,
         `自动同意: ${state.approver.autoAllowedFor(msg.openid) ? "已开启（本会话有效，仅当前用户）" : "未开启"}`,
         `待审批: ${state.approver.pendingCount}`,
         `自动汇报: ${describeProgressMode(state)}`,
       ];
-      if (state.busy) {
+      if (active) {
         const snapshot = state.progress.summary();
         if (snapshot) lines.push("", snapshot);
         // 用户主动问询：恢复自动推送（手动暂停的不算）
@@ -1900,7 +1913,7 @@ async function handleMessageInner(
       }
       const snapshot = state.progress.summary();
       if (!state.progressMuted) state.progressPaused = false;
-      const body = snapshot || (state.busy ? "当前任务刚启动，还没有可汇报的进度。" : "当前没有正在运行的任务。");
+      const body = snapshot || (isRunActive(state) ? "当前任务刚启动，还没有可汇报的进度。" : "当前没有正在运行的任务。");
       await replyTo(
         api,
         state,

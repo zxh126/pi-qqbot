@@ -5,6 +5,16 @@ and versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
 > Chinese changelog: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)
 
+## [2.9.2] - 2026-12-19
+
+### Added
+
+- **QQ can now interrupt a task the terminal/TUI user is running**: a locally started run has no QQ initiator, so any allowlisted QQ user can send `/cancel` (or 「取消」/「停止」/「停」 etc.) to call `ctx.abort()` remotely; runs started from QQ still only allow their original initiator to cancel. Cancelling a local run now keeps the busy flag until `agent_settled`, so new QQ messages queue during the grace period, and `/status`, `/queue`, `/progress` report the local run as in progress.
+
+### Tests
+
+- `test/queue.test.mjs` adds 3 regression cases: QQ `/cancel` interrupts a local TUI run, new messages queue during the cancel grace period, and QQ-initiated runs remain initiator-only. Full `npm test` green across all 25 files.
+
 ## [2.9.1] - 2026-12-19
 
 ### Changed

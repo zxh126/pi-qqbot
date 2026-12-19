@@ -596,6 +596,57 @@ test("files.forceApproval=false（默认）：外发按普通审批规则", asyn
   assert.equal(state2.approver.pendingCount, 0, "已记住放行，不再询问");
 });
 
+test("本机 TUI 发起的任务：QQ 用户可用 /cancel 中断", async () => {
+  const env = setup();
+  const { state } = env;
+  // 模拟本机 TUI 直接开跑：没走 startJob → busy=false / currentOpenid=null，只有 agent_start 记下 ctx
+  await env.pi.emit("agent_start", { type: "agent_start" }, env.ctx);
+  assert.equal(state.busy, false);
+  assert.equal(state.currentOpenid, null);
+
+  await env.say("/status", "user-9");
+  assert.match(env.lastReply(), /状态: 处理中/, "本机任务运行期间 /status 也应显示处理中");
+
+  await env.say("/cancel", "user-9");
+  assert.equal(env.ctx.aborted, true, "应调用本机 run 的 ctx.abort()");
+  assert.equal(state.cancelled, true);
+  assert.equal(state.cancelledBy, "user-9");
+  assert.equal(state.busy, true, "本机 run 取消宽限期内也要保持忙碌，避免新消息抢跑");
+  assert.match(env.lastReply(), /已取消当前任务/);
+  await env.pi.emit("agent_settled", { type: "agent_settled" });
+  await flush();
+  assert.equal(state.busy, false);
+});
+
+test("本机任务中断后的宽限期内，QQ 新消息排队并在 settled 后执行", async () => {
+  const env = setup();
+  const { state } = env;
+  await env.pi.emit("agent_start", { type: "agent_start" }, env.ctx);
+  await env.say("/cancel", "user-9");
+  await env.say("取消后新任务", "user-9");
+  assert.equal(state.queue.size, 1, "宽限期内新消息应先排队");
+  assert.deepEqual(env.dispatchedTexts(), []);
+  await env.pi.emit("agent_settled", { type: "agent_settled" });
+  await flush();
+  assert.deepEqual(env.dispatchedTexts(), ["取消后新任务"]);
+});
+
+test("QQ 发起的任务仍只允许发起人取消，其他 QQ 用户不能打断", async () => {
+  const env = setup();
+  const { state } = env;
+  await env.say("长任务", "user-A");
+  await env.pi.emit("agent_start", { type: "agent_start" }, env.ctx);
+  await env.say("/cancel", "user-B");
+  assert.match(env.lastReply(), /只有发起人可以取消/);
+  assert.equal(env.ctx.aborted, false, "非发起人不能 abort 别人的任务");
+  assert.equal(state.cancelled, false);
+
+  await env.say("/cancel", "user-A");
+  assert.equal(env.ctx.aborted, true, "发起人仍可取消");
+  await env.pi.emit("agent_settled", { type: "agent_settled" });
+  await flush();
+});
+
 // ---------------------------------------------------------------------------
 
 let failed = 0;

@@ -16,7 +16,7 @@ Bridge the **[Pi](https://pi.dev) coding agent** into QQ private (C2C) chats: se
 | **Remote-context notice** | The first QQ message of a session is really handed to pi (loading the extension or chatting locally in the TUI adds nothing), then the bot tells it the conversation comes from a remote QQ user and that the machine may be locked: desktop screenshots / screen OCR / UI automation / headed browsers are off by default, images must be rendered off-screen and sent with `qq_send_file`. Re-injected after context compaction. |
 | **Session-scoped "always allow"** | Tap 🚀 以后都同意 on the approval card (or reply 「以后都同意」) and every approval request of **that user** in the **current session** is auto-approved, including the one already waiting. Auto-allow and remembered decisions are isolated per QQ user; approval actions can only be performed by the user who started the tool call, and `files.forceApproval` strict approvals never accept auto-allow or remembered decisions. |
 | **Single-instance lock** | Only one pi process hosts the QQ gateway; the others stand by and take over automatically when the host exits. |
-| **Cancel a running task** | Send `/cancel` (or 「取消」/「停止」) and the current run is aborted immediately — the QQ reply, the pending tool calls, the half-written answer and the pending queue are all cleaned up. |
+| **Cancel a running task** | Send `/cancel` (or 「取消」/「停止」) and the current run is aborted immediately — the QQ reply, the pending tool calls, the half-written answer and the pending queue are all cleaned up. This also works while the task was started by the terminal/TUI user: a QQ-started run can only be cancelled by its initiator, while a locally started run has no QQ initiator and can be interrupted by any allowlisted QQ user. |
 | **Slash-command routing** | QQ messages starting with `/` are routed: pi extension commands, prompt templates and `/skill:name` are dispatched to pi; a set of pi built-ins (`/reload`, `/new`, `/compact`, `/session`, `/name`, `/model`, `/thinking`, `/quit`) is taken over; host-only commands are answered instead of being fed to the model. |
 | **Progress reports** | While a run is in progress the bot posts a short progress summary (turns, tool calls, the tool currently running, tokens) every `progress.intervalMs` (default **15 s**). Ask at any time with `/progress` (aliases `/p`, 「进度」). `/progress off` pauses the automatic reports for the rest of the session, `/progress on` brings them back. If a report cannot be delivered the automatic reports stay quiet until you ask again. |
 | **Secret redaction** | Anything leaving the machine is scrubbed first — progress reports, approval prompts, queue previews and the log file: `Authorization` headers (incl. QQ bot tokens), `sk-…` / `ghp_…` / `npm_…` / `AKIA…` / JWTs / PEM blocks, `token=` / `password=` / `--api-key` values, URL `user:pass@`, and long high-entropy strings. |
@@ -418,12 +418,16 @@ silence word (「别说了」「闭嘴」) pause the reports. Sentences like 「
 ### Cancelling a run
 
 Long tasks started from QQ (installs, builds, a runaway agent loop) can be interrupted without going
-back to the machine:
+back to the machine — and so can a task the terminal/TUI user is currently running:
 
 ```
 you: /cancel
 bot: 已取消当前任务，并终止了 1 个待审批请求，队列中的 2 条已清空。可以发送新消息继续。
 ```
+
+Ownership: a run started by a QQ user can only be cancelled by that same user; a run started locally
+in the terminal/TUI has no QQ initiator, so any allowlisted QQ user can interrupt it. A bare `/status`
+also reports the local run as in progress.
 
 What it does, in order: terminate every pending approval request, empty the queue, call `ctx.abort()` on
 the current run (the same path as pressing Escape in the TUI), drop the partially streamed answer so it is

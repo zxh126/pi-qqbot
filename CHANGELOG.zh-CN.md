@@ -5,6 +5,16 @@
 
 > 英文版 changelog：[CHANGELOG.en.md](CHANGELOG.en.md)
 
+## [2.9.2] - 2026-12-19
+
+### Added
+
+- **QQ 侧可中断终端用户正在运行的任务**：本机 TUI/终端发起的 run 没有 QQ 发起人，allowlist 内的 QQ 用户发 `/cancel`（或「取消」「停止」「停」等）即可调用 `ctx.abort()` 从远端中断；QQ 发起的任务仍只允许原发起人取消。本机任务取消后同样保持忙碌到 `agent_settled`，期间 QQ 新消息排队，`/status`、`/queue`、`/progress` 也会把本机 run 识别为处理中。
+
+### Tests
+
+- `test/queue.test.mjs` 新增 3 个回归用例：本机 TUI 任务可被 QQ `/cancel` 中断、取消宽限期内新消息排队、QQ 任务只允许发起人取消。全套 `npm test` 25 个文件全绿。
+
 ## [2.9.1] - 2026-12-19
 
 ### Changed
