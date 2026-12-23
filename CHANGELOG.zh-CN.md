@@ -5,6 +5,17 @@
 
 > 英文版 changelog：[CHANGELOG.en.md](CHANGELOG.en.md)
 
+## [2.9.4] - 2026-12-23
+
+### Documentation
+
+- 中文配置表的 `commands` 行补充 `allowUpdate`，与 `config.ts` 及英文 `README.md` 保持一致（合并 PR #1）。
+- 修正 `docs/README.zh-CN.md` 两处错别字（「拒绍」→「拒绝」）。
+
+### Tests
+
+- 仅文档改动，无运行时变更；全套 `npm test` 25 个文件全绿。
+
 ## [2.9.3] - 2026-12-19
 
 ### Fixed

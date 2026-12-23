@@ -5,6 +5,17 @@ and versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
 > Chinese changelog: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)
 
+## [2.9.4] - 2026-12-23
+
+### Documentation
+
+- Added `allowUpdate` to the `commands` row of the Chinese config table, matching `config.ts` and the English `README.md` (merged PR #1).
+- Fixed two typos in `docs/README.zh-CN.md` (「拒绍」 → 「拒绝」).
+
+### Tests
+
+- Documentation-only change with no runtime impact; full `npm test` green across all 25 files.
+
 ## [2.9.3] - 2026-12-19
 
 ### Fixed
