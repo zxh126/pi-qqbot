@@ -93,7 +93,7 @@ pi install ./pi-qqbot
 | `approve.tools` | `["bash","powershell","write","edit"]` | 需要审批的工具名；带 `destructiveHint` 注解的工具同样会拦截 |
 | `approve.remember` | `true` | 会话内按工具记住决策（同类工具不再重复询问） |
 | `commands` | 见下 | 斜杠命令路由开关：`passthrough`、`allowReload`、`allowQuit`、`allowUpdate`、`allowSession` |
-| `queue.max` | `20` | 任务运行期间最多排队多少条；`0` = 关闭排队（忙碌时直接拒绍，回到旧行为） |
+| `queue.max` | `20` | 任务运行期间最多排队多少条；`0` = 关闭排队（忙碌时直接拒绝，回到旧行为） |
 | `queue.ack` | `true` | 排队消息开始执行时是否回执 QQ（入队回执总是会发） |
 | `progress.enabled` | `true` | 任务运行期间是否定期推送进度摘要（会话启动时读取，改完需 `/new` 或重启；运行时用 `/progress off`） |
 | `progress.intervalMs` | `15000` | 推送间隔（可用环境变量 `PI_QQBOT_PROGRESS_MS` 覆盖，便于测试） |
@@ -337,7 +337,7 @@ pi 的会话一次只跑一轮 agent run，所以串行调度由 bot 自己做�
   回复发给该条消息的发送者。
 - 下一条在 pi **settled**（不再有任何自动续跑）之后才启动，所以重试、压缩重试、follow-up 轮次
   不会被从中间撗断。
-- 队列上限为 `queue.max`，超出时拒绍入队并回执；`queue.max: 0` 回到旧的「上一条消息还在处理中」。
+- 队列上限为 `queue.max`，超出时拒绝入队并回执；`queue.max: 0` 回到旧的「上一条消息还在处理中」。
 - 交给 pi 失败时（通常上一轮还没收尾）任务会放回队首重试，不丢消息；已经真的启动过 run 的报错
   不会重试，避免同一条消息执行两次。
 - 控制类指令**不排队**：审批回复、`/status`、`/queue`、`/reset`、`/help`、pi 内置命令与 `/cancel`
