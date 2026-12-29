@@ -209,10 +209,10 @@ test("looksLikeSecret 不假设任何前缀：sk/ark/AIza/十六进制/base64/�
 	// 各类真实 key 形态（均不要求 sk- 开头）
 	for (const key of [
 		"sk-abcdef0123456789abcd",
-		"ark-a104a68e-74f9-4b4a-8b04-b8f4877a2486-c9494",
+		"ark-test-fixture-not-a-real-key-0000",
 		"AIzaSyD1234567890abcdefghijklmnopqrs",
 		"0123456789abcdef0123456789abcdef",
-		"044c8d4e8fdc49b0ac1cb2a572233490.908gbHtwQ2EXqYls",
+		"0123456789abcdef0123456789abcdef.SAMPLEbase64value0",
 		"AbCd+Ef/Gh1234==",
 	]) {
 		assert.equal(m.looksLikeSecret(key), true, `应认出来：${key}`);
