@@ -1,6 +1,7 @@
 import WebSocket from "ws";
 import { GATEWAY_PATH } from "../constants";
 import { log } from "../logger";
+import { parseEnvCommand } from "../env";
 
 const OP_DISPATCH = 0;
 const OP_HEARTBEAT = 1;
@@ -352,12 +353,17 @@ export class QQGateway {
           size: Number.isFinite(Number(a.size)) ? Number(a.size) : undefined,
         }))
         .filter((a: any) => a.url);
-      // 下载地址带 rkey（临时凭据），日志只留类别与来源主机
+      // 下载地址带 rkey（临时凭据），日志只留类别与来源主机；/env 值绝不进日志
+      const rawContent = String(d.content ?? "");
+      const envCmd = parseEnvCommand(rawContent);
+      const contentForLog = envCmd
+        ? `[/env action=${envCmd.action}${envCmd.action === "set" || envCmd.action === "unset" ? ` name=${envCmd.name}` : ""}]`
+        : rawContent.slice(0, 80);
       log(
         "[gateway] C2C 消息 openid=",
         String(d.author?.user_openid ?? d.author?.id ?? d.openid ?? ""),
         "content=",
-        String(d.content ?? "").slice(0, 80),
+        contentForLog,
         "attachments=",
         attachments.length,
         attachments.length > 0

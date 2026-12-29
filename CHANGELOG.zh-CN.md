@@ -5,6 +5,22 @@
 
 > 英文版 changelog：[CHANGELOG.en.md](CHANGELOG.en.md)
 
+## [2.10.0] - 2026-12-29
+
+### Added
+
+- **QQ 侧 `/env` 本地环境变量注入**：`/env set VAR=VALUE` / `/env set VAR VALUE`、`/env list`、`/env unset VAR`。在消息入口、日志与斜杠路由之前拦截，不调用 `pi.sendUserMessage`、不入队、不经过模型；值只写入当前进程 `process.env`（内存，重启失效）并由后续 bash 工具继承。回执仅显示变量名与长度，`/env list` 仅显示掩码。
+- 支持 `globalThis.__piEnvInjectSet/__piEnvInjectUnset` 钩子（由可选的 `pi-env-inject` 扩展提供），把注入值同步加入该扩展的工具输出脱敏表。
+- 新增 `env.ts` 集中解析与本地环境管理；`/help`、英文 `README.md` 与中文 `docs/README.zh-CN.md` 补充用法与安全说明。
+
+### Fixed
+
+- **日志泄露 `/env` 明文值**：`qq/gateway.ts` 收到 C2C 消息时的 `content=` 日志改为对 `/env` 只记录 action 与变量名，绝不落盘明文值；`index.ts` 的消息日志同样只记录 action/name。
+
+### Tests
+
+- 新增 `test/env.test.mjs`：覆盖解析、set/list/unset、不进模型/队列/日志、allowlist、用法错误与 `__piEnvInjectSet/Unset` 钩子集成。全套 `npm test` 通过（含 macOS `/var` 符号链接下 lock 测试修复）。
+
 ## [2.9.4] - 2026-12-23
 
 ### Documentation

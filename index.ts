@@ -32,6 +32,16 @@ import {
   uploadRichMedia,
 } from "./qq/upload";
 import { log, configureLog } from "./logger";
+import {
+  ENV_USAGE,
+  formatEnvListReply,
+  formatEnvSetReply,
+  formatEnvUnsetReply,
+  parseEnvCommand,
+  setLocalEnv,
+  unsetLocalEnv,
+  type EnvCommand,
+} from "./env";
 import { claimAny, startClaimRetry, reserveBeforeRelease, readOwner, type Claim } from "./lock";
 import { AuthManager } from "./qq/auth";
 import { QQApi } from "./qq/api";
@@ -1579,11 +1589,37 @@ function isControlMessage(state: State, msg: QQMessage): boolean {
   if (!text) return false;
   if (isCancelIntent(text)) return true;
   if (/^\/(?:cancel|queue)\b/i.test(text)) return true;
+  if (/^\/env(?:\s|$)/i.test(text)) return true;
   if (/^\/qq\s+pick\b/i.test(text)) return true;
   const parsed = state.approver.parseReply(text);
   if (!parsed) return false;
   if (parsed.decision === "terminate" || parsed.decision === "always" || parsed.decision === "revoke") return true;
   return state.approver.pendingCount > 0;
+}
+
+/** 处理 QQ 侧 /env 指令：直接写当前进程 env，不经过 pi.sendUserMessage / 模型。 */
+export async function handleEnvCommand(
+  api: QQApi,
+  state: State,
+  openid: string,
+  cmd: EnvCommand,
+): Promise<void> {
+  if (cmd.action === "usage") {
+    const text = cmd.reason && cmd.reason !== ENV_USAGE ? `${cmd.reason}\n${ENV_USAGE}` : ENV_USAGE;
+    await replyTo(api, state, openid, text);
+    return;
+  }
+  if (cmd.action === "list") {
+    await replyTo(api, state, openid, formatEnvListReply());
+    return;
+  }
+  if (cmd.action === "unset") {
+    const existed = unsetLocalEnv(cmd.name);
+    await replyTo(api, state, openid, formatEnvUnsetReply(cmd.name, existed));
+    return;
+  }
+  setLocalEnv(cmd.name, cmd.value);
+  await replyTo(api, state, openid, formatEnvSetReply(cmd.name, cmd.value));
 }
 
 export function handleMessage(
@@ -1617,12 +1653,28 @@ async function handleMessageInner(
     return;
   }
   try {
-    log("[msg] 收到消息 openid=", msg.openid, "content=", msg.content.slice(0, 100));
+    const envCmd = (msg.attachments?.length ?? 0) === 0 ? parseEnvCommand(msg.content) : null;
+    if (envCmd) {
+      // Never log the value of /env set; only action + variable name.
+      log(
+        "[env] 收到命令 openid=",
+        msg.openid,
+        "action=",
+        envCmd.action,
+        envCmd.action === "set" || envCmd.action === "unset" ? `name=${envCmd.name}` : "",
+      );
+    } else {
+      log("[msg] 收到消息 openid=", msg.openid, "content=", msg.content.slice(0, 100));
+    }
     if (cfg.allowlist.length > 0 && !cfg.allowlist.includes(msg.openid)) {
       log("[msg] 被 allowlist 拦截");
       return;
     }
     state.passiveRefs.set(msg.openid, { msgId: msg.msgId, receivedAt: Date.now() });
+    if (envCmd) {
+      await handleEnvCommand(api, state, msg.openid, envCmd);
+      return;
+    }
 
     // ---- 附件落盘：图片 / 语音 / 视频 / 文档 / 压缩包 / 普通文件 ----
     // 落盘后拼成「图片路径 <path>」这类标记行交给 pi；有附件时绕过 picker/指令/审批路由
@@ -1899,6 +1951,7 @@ async function handleMessageInner(
           "/reset — 清空回复缓冲、审批记忆与自动同意（不换会话；换会话发 /new）",
           "/cancel（或「取消」「停止」「停」）— 中断正在运行的任务并清空队列",
           "/sendfile <路径> — 把本机文件发到你的 QQ（png/jpg/mp4/silk 直显，其余为文件卡片；agent 外发的审批按 files.forceApproval 配置）",
+          "/env set VAR=VALUE 或 /env set VAR VALUE — 在本机注入环境变量（不进入模型上下文）；/env list、/env unset VAR",
           "只关进度推送：/progress off（或「别汇报了」「闭嘴」）；「停」是中断任务，不是静音",
           "/help — 帮助",
           "不支持 ! / !! 命令：那是主机 pi 的 shell 快捷方式，QQ 侧只回执不执行；要跑命令直接用中文说需求。",

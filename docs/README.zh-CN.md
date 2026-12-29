@@ -24,7 +24,7 @@
 | **图片与文件** | QQ 里发来的附件会先下载到临时文件，再以标记行交给 pi——图片是 `图片路径 <path>`，其余按类型是 `语音路径` / `视频路径` / `文档路径` / `压缩包路径` / `文件路径`；QQ 侧收到一条回执（数量、类型、路径）。pi 的 `read` 工具能直接看图片，`bash` 能处理文件。 |
 | **把本机文件发到 QQ** | 让 agent 把机器上的文件发给你（「把 D:\docs\报告.pdf 发给我」）或发 `/sendfile <路径>`；机器人按 5MB 分片上传（QQ 富媒体），图片(png/jpg) / 视频(mp4) / 语音(silk) 直接展示，其余变成可下载的文件卡片。外发是否审批由 `files.forceApproval` 决定（默认不强制，见下文）。 |
 | **TUI 状态栏** | pi 状态栏显示 🐧 图标，旁边显示当前接入的 bot 名称（如 `🐧 work`）；断开/待命时名称置灰。 |
-| **内置指令** | `/status`、`/queue`、`/progress`、`/reset`、`/cancel`、`/sendfile`、`/update`、`/help`。 |
+| **内置指令** | `/status`、`/queue`、`/progress`、`/reset`、`/cancel`、`/sendfile`、`/env`、`/update`、`/help`。 |
 | **`!` / `!!` 只回执、不执行** | 这两个 shell 快捷前缀只在 pi 的 TUI / RPC 前端生效，扩展 API 没有等价能力，所以 QQ 侧只回一条说明，既不执行、也不把 `!ls` 当聊天丢给模型。要跑命令直接用中文说需求，agent 会调 `bash` 工具并在执行前向你申请审批。 |
 
 ## 安装
@@ -143,6 +143,17 @@ pi-qqbot 自己的变量统一用 `PI_QQBOT_*` 名字空间，避免吃到别的
 | `/progress on` | **恢复自动进度汇报**（别名：`resume`、`start`、`恢复`、「恢复汇报」、「继续汇报」） |
 | `/cancel` | **中断当前正在运行的任务**并清空队列（别名：`/stop`、`/abort`、「取消」、「停止」、「中止」、「终止」、「算了」、「停」、「停下」、「停一下」、「别跑了」）。注意：单说「停」是中断**任务**，要关进度推送请说「别汇报了」「闭嘴」或 `/progress off` |
 | `/help` | 帮助 |
+| `/env set VAR=VALUE` / `/env set VAR VALUE` | **把环境变量注入当前 pi 进程，不发送给模型**（`/env list`、`/env unset VAR`）。由 pi-qqbot 本地处理——不排队、日志不记录值、不派发给 pi；值只写入 `process.env`（仅内存，重启失效），后续 bash 工具自动继承。若加载了可选的 `pi-env-inject` 扩展，其 `__piEnvInjectSet` 钩子还会把该值加入工具输出的脱敏表。 |
+
+### 从 QQ 注入环境变量
+
+`/env` 完全在 pi-qqbot 本地处理，在斜杠命令路由、审批与 `pi.sendUserMessage` 之前就被拦截：
+
+- `/env set VAR=VALUE` 或 `/env set VAR VALUE` 写入当前 pi 进程的 `process.env.VAR`，回执只包含变量名和值的长度。
+- `/env list` 显示变量名与掩码；`/env unset VAR` 移除。
+- 值只存在内存中（不写盘、不进日志），不排在正在运行的任务后面；若未加载可选的 `pi-env-inject` 扩展，则不会自动从工具输出里脱敏（该扩展提供 `__piEnvInjectSet`/`__piEnvInjectUnset` 钩子用于接入）。
+- 带附件的消息会像其他斜杠命令一样绕过 `/env`。QQ allowlist 仍然生效。
+- 安全提示：值仍会经过 QQ 服务器，能看到该聊天记录的人都能看到明文。建议使用私聊 + allowlist，并在设置后撤回消息。该功能只防止误把值送进模型上下文/日志，不是对抗有 shell 权限的恶意模型的硬边界。
 
 ### QQ 里发来的图片与文件
 

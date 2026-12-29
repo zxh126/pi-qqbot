@@ -27,7 +27,7 @@ Bridge the **[Pi](https://pi.dev) coding agent** into QQ private (C2C) chats: se
 | **Images & files** | Anything you attach in QQ is downloaded to a temp file and handed to pi as a marked line — `图片路径 <path>` for images, `语音路径` / `视频路径` / `文档路径` / `压缩包路径` / `文件路径` for the rest — and QQ gets a receipt with the counts and paths. pi's `read` tool can open the image, `bash` can process the file. |
 | **Send files to your QQ** | Ask the agent to send a file from the machine (`把 D:\docs\report.pdf 发给我`) or run `/sendfile <path>`; the bot uploads it in 5 MB chunks (QQ rich media) and sends it as an image / video / voice / file card. Images (png/jpg), videos (mp4) and voice (silk) render natively; everything else arrives as a downloadable file card. Approval behavior follows `files.forceApproval` (off by default — see below). |
 | **TUI status bar** | The pi status bar shows a 🐧 indicator followed by the current bot name (e.g. `🐧 work`); the name is dimmed while disconnected/standby. |
-| **Built-in commands** | `/status`, `/queue`, `/progress` (+ `/progress off` / `on`), `/reset`, `/cancel`, `/sendfile`, `/update`, `/help`. |
+| **Built-in commands** | `/status`, `/queue`, `/progress` (+ `/progress off` / `on`), `/reset`, `/cancel`, `/sendfile`, `/env`, `/update`, `/help`. |
 | **`!` / `!!` are answered, not executed** | pi's shell shortcuts only exist inside its TUI / RPC front end, and the extension API exposes no equivalent — so the bot replies with an explanation instead of forwarding `!ls` to the model. Ask in plain language and the agent runs it through the `bash` tool, with a QQ approval first. |
 
 ## Install
@@ -149,6 +149,17 @@ Start pi, then message the bot in QQ; pi handles it and replies.
 | `/cancel` | **Interrupt the task that is running right now** and empty the queue (aliases: `/stop`, `/abort`, 「取消」, 「停止」, 「中止」, 「终止」, 「算了」, 「停」, 「停下」, 「停一下」, 「别跑了」). Note: a bare 「停」 interrupts the *task*; to silence progress reports say 「别汇报了」/「闭嘴」 or `/progress off` |
 | `/sendfile <path>` | **Send a file from this machine to your QQ** (e.g. `/sendfile D:\docs\a.pdf`); QQ gets an image / video / voice / file card. Requires QQ-side approval when the agent initiates it |
 | `/help` | Show help |
+| `/env set VAR=VALUE` / `/env set VAR VALUE` | **Inject an environment variable into the current pi process without sending it to the model** (`/env list`, `/env unset VAR`). Handled locally by pi-qqbot — never queued, never logged with its value, never dispatched to pi; the value only goes into `process.env` (memory only, cleared on restart) and is inherited by subsequent bash tools. If the optional `pi-env-inject` extension is loaded, its `__piEnvInjectSet` hook also adds the value to its tool-result redaction table. |
+
+### Injecting environment variables from QQ
+
+`/env` is handled entirely inside pi-qqbot before slash-command routing, approvals or `pi.sendUserMessage`:
+
+- `/env set VAR=VALUE` or `/env set VAR VALUE` writes `process.env.VAR` in the current pi process and replies with the variable name and value length only.
+- `/env list` shows variable names with masks; `/env unset VAR` removes one.
+- Values are kept in memory only (never written to disk or the log), are not queued behind a running task, and are **not** redacted from tool output unless the optional `pi-env-inject` extension is loaded (it exposes `__piEnvInjectSet`/`__piEnvInjectUnset` for this purpose).
+- Messages with attachments bypass `/env` like every other slash command. The QQ allowlist still applies.
+- Security note: the value still travels through QQ's servers and is visible to anyone who can read that chat. Prefer a private chat with an allowlist, and recall the message after setting it. This prevents accidental leakage into the model context/logs, not a malicious model with shell access.
 
 ### Images and files from QQ
 

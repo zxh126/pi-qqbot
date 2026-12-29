@@ -5,6 +5,22 @@ and versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
 > Chinese changelog: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)
 
+## [2.10.0] - 2026-12-29
+
+### Added
+
+- **Local `/env` variable injection from QQ**: `/env set VAR=VALUE` / `/env set VAR VALUE`, `/env list`, `/env unset VAR`. Intercepted at message entry before logging and slash routing; it never calls `pi.sendUserMessage`, never queues, and never reaches the model. Values are written only to the current process's `process.env` (memory only, cleared on restart) and inherited by subsequent bash tools. Replies include only the variable name and value length; `/env list` shows masks.
+- Supports the `globalThis.__piEnvInjectSet/__piEnvInjectUnset` hooks (provided by the optional `pi-env-inject` extension) so injected values also join that extension's tool-output redaction table.
+- Added `env.ts` for parsing and local env management; documented usage and security notes in `/help`, `README.md`, and `docs/README.zh-CN.md`.
+
+### Fixed
+
+- **Plaintext `/env` values leaking into logs**: the C2C `content=` log in `qq/gateway.ts` now logs only the action and variable name for `/env`; the message log in `index.ts` does the same.
+
+### Tests
+
+- Added `test/env.test.mjs` covering parsing, set/list/unset, not reaching the model/queue/log, allowlist, usage errors, and the `__piEnvInjectSet/Unset` hook integration. Full `npm test` passes (including a macOS `/var` symlink portability fix in the lock test).
+
 ## [2.9.4] - 2026-12-23
 
 ### Documentation
