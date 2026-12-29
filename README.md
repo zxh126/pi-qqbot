@@ -2,7 +2,7 @@
 
 Bridge the **[Pi](https://pi.dev) coding agent** into QQ private (C2C) chats: send a message from QQ and let the agent work on the machine where pi runs — with remote approval before it executes dangerous tools.
 
-**English** | [简体中文](https://github.com/zxh126/pi-qqbot/blob/main/docs/README.zh-CN.md)
+**English** | [简体中文](docs/README.zh-CN.md)
 
 > **Repository**: main — [github.com/zxh126/pi-qqbot](https://github.com/zxh126/pi-qqbot) · mirror/backup — [gitee.com/zxh126/pi-qqbot](https://gitee.com/zxh126/pi-qqbot)
 >

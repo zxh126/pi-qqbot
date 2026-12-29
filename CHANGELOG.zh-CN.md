@@ -9,7 +9,7 @@
 
 ### Changed
 
-- 仓库主地址迁到 GitHub（https://github.com/zxh126/pi-qqbot），原 Gitee 仓库（https://gitee.com/zxh126/pi-qqbot）保留为备用镜像；README、`docs/README.zh-CN.md`、`AGENTS.md` 与 `package.json` 的 `repository` / `homepage` / `bugs` 同步更新。
+- 仓库主地址迁到 GitHub（https://github.com/zxh126/pi-qqbot），原 Gitee 仓库（https://gitee.com/zxh126/pi-qqbot）保留为备用镜像；README、`docs/README.zh-CN.md`、`AGENTS.md` 与 `package.json` 的 `repository` / `homepage` / `bugs` 同步更新；文档间互跳（README ↔ docs/README.zh-CN.md）改用相对路径，不再绑定具体仓库。
 
 ### Fixed
 

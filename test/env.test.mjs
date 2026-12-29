@@ -190,6 +190,11 @@ test("危险变量名（PATH / NODE_OPTIONS / LD_PRELOAD 等）拒绝注入", as
     ["PATH", "/tmp/evil"],
     ["LD_PRELOAD", "/tmp/x.so"],
     ["BASH_ENV", "/tmp/x.sh"],
+    ["BASHOPTS", "x"],
+    ["BASH_FUNC", "x"],
+    ["PYTHONPATH", "/tmp"],
+    ["GIT_CONFIG_GLOBAL", "/tmp/gitconfig"],
+    ["NPM_CONFIG_USERCONFIG", "/tmp/npmrc"],
   ]) {
     await h.send(`/env set ${name}=${value}`);
     assert.match(h.sent.at(-1).text, /不允许/, `${name} 应被拒绝`);

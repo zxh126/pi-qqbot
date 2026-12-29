@@ -9,7 +9,7 @@ and versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Moved the primary repository to GitHub (https://github.com/zxh126/pi-qqbot); the original Gitee repository (https://gitee.com/zxh126/pi-qqbot) is kept as a backup mirror. README, `docs/README.zh-CN.md`, `AGENTS.md` and `package.json` (`repository` / `homepage` / `bugs`) were updated accordingly.
+- Moved the primary repository to GitHub (https://github.com/zxh126/pi-qqbot); the original Gitee repository (https://gitee.com/zxh126/pi-qqbot) is kept as a backup mirror. README, `docs/README.zh-CN.md`, `AGENTS.md` and `package.json` (`repository` / `homepage` / `bugs`) were updated accordingly; cross-document links (README ↔ docs/README.zh-CN.md) are now relative so they work on any host.
 
 ### Fixed
 

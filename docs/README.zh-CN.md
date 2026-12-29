@@ -2,7 +2,7 @@
 
 把 **[Pi](https://pi.dev) coding agent** 接入 QQ 单聊的桥接插件：在 QQ 里发一句话，让 AI 在运行 pi 的那台机器上干活 —— 执行危险工具前会先在 QQ 里向你申请审批。
 
-[English](https://github.com/zxh126/pi-qqbot/blob/main/README.md) | **简体中文**
+[English](../README.md) | **简体中文**
 
 > **仓库**：主仓库 [github.com/zxh126/pi-qqbot](https://github.com/zxh126/pi-qqbot)；备用仓库（镜像）[gitee.com/zxh126/pi-qqbot](https://gitee.com/zxh126/pi-qqbot)。
 >
