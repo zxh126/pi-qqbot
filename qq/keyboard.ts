@@ -59,10 +59,20 @@ export function decodeButtonData(raw: unknown): ApprovalButtonData | PickButtonD
   try {
     const parsed = JSON.parse(raw) as Partial<ApprovalButtonData | PickButtonData> | null;
     if (!parsed || typeof parsed !== "object") return undefined;
-    if (parsed.t === "approval" && (parsed.d === "allow" || parsed.d === "deny" || parsed.d === "always")) {
+    if (
+      parsed.t === "approval" &&
+      (parsed.d === "allow" || parsed.d === "deny" || parsed.d === "always") &&
+      typeof parsed.s === "number" &&
+      Number.isFinite(parsed.s)
+    ) {
       return parsed as ApprovalButtonData;
     }
-    if (parsed.t === "pick" && typeof parsed.i === "number" && Number.isFinite(parsed.i)) {
+    if (
+      parsed.t === "pick" &&
+      typeof parsed.i === "number" &&
+      Number.isInteger(parsed.i) &&
+      parsed.i > 0
+    ) {
       return parsed as PickButtonData;
     }
   } catch {

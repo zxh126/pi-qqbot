@@ -327,18 +327,18 @@ export class QQGateway {
       this.resumeAttempted = false;
       this.reconnectAttempt = 0;
       log("[gateway] ✅ READY，bot 已上线 session=", this.sessionId);
-      this.opts.connected();
+      this.safeCall("connected", () => this.opts.connected());
       return;
     }
     if (t === "RESUMED") {
       this.resumeAttempted = false;
       this.reconnectAttempt = 0;
       log("[gateway] RESUMED 会话恢复");
-      this.opts.connected();
+      this.safeCall("connected", () => this.opts.connected());
       return;
     }
     if (t === "INTERACTION_CREATE") {
-      this.opts.interaction(d as QQInteractionEvent);
+      this.safeCall("interaction", () => this.opts.interaction(d as QQInteractionEvent));
       return;
     }
     if (t === "C2C_MESSAGE_CREATE") {
@@ -378,14 +378,25 @@ export class QQGateway {
               .join(",")
           : "",
       );
-      this.opts.message({
-        openid: String(d.author?.user_openid ?? d.author?.id ?? d.openid ?? ""),
-        content: String(d.content ?? ""),
-        msgId: String(d.id ?? d.msg_id ?? ""),
-        timestamp: Date.parse(String(d.timestamp ?? "")) || Date.now(),
-        attachments,
-        quotedText: undefined,
-      });
+      this.safeCall("message", () =>
+        this.opts.message({
+          openid: String(d.author?.user_openid ?? d.author?.id ?? d.openid ?? ""),
+          content: String(d.content ?? ""),
+          msgId: String(d.id ?? d.msg_id ?? ""),
+          timestamp: Date.parse(String(d.timestamp ?? "")) || Date.now(),
+          attachments,
+          quotedText: undefined,
+        }),
+      );
+    }
+  }
+
+  /** 回调异常不能冒到 ws 事件里（会变成未捕获异常）；同步抛错和异步 reject 都兑住 */
+  private safeCall(label: string, fn: () => unknown): void {
+    try {
+      void Promise.resolve(fn()).catch((error) => log(`[gateway] ${label} 回调失败:`, String(error)));
+    } catch (error) {
+      log(`[gateway] ${label} 回调异常:`, String(error));
     }
   }
 }

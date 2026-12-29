@@ -74,7 +74,8 @@ export class MessageQueue {
 
 	/** 只读快照（保持插入顺序） */
 	list(): readonly QueuedJob[] {
-		return this.jobs;
+		// 返回副本：调用方（/queue 展示、统计）不该能改到内部数组
+		return [...this.jobs];
 	}
 
 	push(openid: string, text: string): PushResult {

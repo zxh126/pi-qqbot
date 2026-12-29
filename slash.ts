@@ -964,7 +964,13 @@ export async function runBridge(
 					reply(moneyText(usageMoney()));
 					return;
 				}
-				const rateCommand = `/usage rate ${rest}`;
+				// 只取单行：用户输入里的换行不能拼出第二条斜杠命令
+				const rateArg = rest.replace(/[\r\n]+/g, " ").trim();
+				if (!rateArg) {
+					reply(moneyText(usageMoney()));
+					return;
+				}
+				const rateCommand = `/usage rate ${rateArg}`;
 				try {
 					await pi.sendUserMessage(rateCommand, { expandPromptTemplates: true });
 				} catch (error) {

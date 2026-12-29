@@ -57,7 +57,21 @@ export function compareVersions(a: string, b: string): number {
 	if (left.pre === null && right.pre === null) return 0;
 	if (left.pre === null) return 1;
 	if (right.pre === null) return -1;
-	return left.pre < right.pre ? -1 : left.pre > right.pre ? 1 : 0;
+	// 预发布号逐段比：数字段按数值（beta.10 > beta.9），其余按字典序
+	const lp = left.pre.split(".");
+	const rp = right.pre.split(".");
+	for (let index = 0; index < Math.max(lp.length, rp.length); index += 1) {
+		const a = lp[index];
+		const b = rp[index];
+		if (a === undefined) return -1;
+		if (b === undefined) return 1;
+		if (a === b) continue;
+		const na = /^\d+$/.test(a) ? Number(a) : NaN;
+		const nb = /^\d+$/.test(b) ? Number(b) : NaN;
+		if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
+		return a < b ? -1 : 1;
+	}
+	return 0;
 }
 
 // ---------------------------------------------------------------------------

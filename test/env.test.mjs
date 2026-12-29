@@ -181,6 +181,27 @@ test("优先调用 pi-env-inject 全局钩子", async () => {
   }
 });
 
+test("危险变量名（PATH / NODE_OPTIONS / LD_PRELOAD 等）拒绝注入", async () => {
+  const h = makeHarness();
+  const beforePath = process.env.PATH;
+  const beforeNode = process.env.NODE_OPTIONS;
+  for (const [name, value] of [
+    ["NODE_OPTIONS", "--require /tmp/x.js"],
+    ["PATH", "/tmp/evil"],
+    ["LD_PRELOAD", "/tmp/x.so"],
+    ["BASH_ENV", "/tmp/x.sh"],
+  ]) {
+    await h.send(`/env set ${name}=${value}`);
+    assert.match(h.sent.at(-1).text, /不允许/, `${name} 应被拒绝`);
+  }
+  assert.equal(process.env.PATH, beforePath);
+  assert.equal(process.env.NODE_OPTIONS, beforeNode);
+  assert.equal(process.env.LD_PRELOAD, undefined);
+  assert.equal(process.env.BASH_ENV, undefined);
+  assert.equal(env.isBlockedEnvName("node_options"), true, "大小写不敏感");
+  assert.equal(env.isBlockedEnvName("OPENAI_API_KEY"), false);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

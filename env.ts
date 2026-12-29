@@ -9,6 +9,45 @@
 
 const ENV_USAGE = "用法：/env set VAR=VALUE 或 /env set VAR VALUE；/env list；/env unset VAR";
 
+/**
+ * 危险变量名：改了会影响宿主 pi 后续派生的所有子进程（= 远程执行代码），
+ * 超出「注入一个 API key」的设计意图，QQ 侧一律拒绝。
+ */
+const BLOCKED_ENV_NAMES = new Set([
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "NODE_EXTRA_CA_CERTS",
+  "PATH",
+  "HOME",
+  "SHELL",
+  "USER",
+  "LOGNAME",
+  "IFS",
+  "ENV",
+  "BASH_ENV",
+  "BASH_FUNC",
+  "PROMPT_COMMAND",
+  "PYTHONSTARTUP",
+  "PYTHONPATH",
+  "PERL5OPT",
+  "RUBYOPT",
+  "GIT_SSH_COMMAND",
+  "GIT_EXTERNAL_DIFF",
+  "SSH_AUTH_SOCK",
+  "TMPDIR",
+  "PWD",
+  "CDPATH",
+]);
+const BLOCKED_ENV_PREFIX = /^(?:LD_|DYLD_|BASH_FUNC_)/i;
+
+export function isBlockedEnvName(name: string): boolean {
+  const upper = String(name ?? "").toUpperCase();
+  return BLOCKED_ENV_NAMES.has(upper) || BLOCKED_ENV_PREFIX.test(upper) || /[^A-Z0-9_]/.test(upper);
+}
+
+export const ENV_BLOCKED_REASON = (name: string) =>
+  `⛔ $${name} 不允许从 QQ 注入（会影响宿主派生的子进程/环境，属危险变量）。`;
+
 export type EnvCommand =
   | { action: "set"; name: string; value: string }
   | { action: "unset"; name: string }

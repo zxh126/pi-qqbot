@@ -5,6 +5,27 @@
 
 > 英文版 changelog：[CHANGELOG.en.md](CHANGELOG.en.md)
 
+## [2.10.1] - 2026-12-29
+
+### Changed
+
+- 仓库主地址迁到 GitHub（https://github.com/zxh126/pi-qqbot），原 Gitee 仓库（https://gitee.com/zxh126/pi-qqbot）保留为备用镜像；README、`docs/README.zh-CN.md`、`AGENTS.md` 与 `package.json` 的 `repository` / `homepage` / `bugs` 同步更新。
+
+### Fixed
+
+- **脱敏漏网**：JSON 引号形式的 `"Authorization": "Bearer …"` / `"apiKey": "Bearer …"` 之前只把 `Bearer` 打成 `***`，token 原样留在日志与 QQ 回复里；现在整段打码且重复执行幂等。`redactDeep` 深层嵌套（>6 层）继续脱敏，同一对象共享引用不再被误判成 `[Circular]`。
+- **审批 fail-open**：`/cancel` 清空 `currentOpenid` 后到 run 真正收尾之间，新冒出的 tool call 会被当成「本机 run」跳过审批；新增 `runOpenid`，QQ run 全程走审批，且审批通道不可用时 fail closed 直接拒绝。
+- **配置被覆盖抹掉**：`auth.json` / `models.json` 解析失败时不再当成 `{}` 合并写回（会清掉其它 provider 的密钥），改为拒绝写入并返回错误；原子写临时文件加随机后缀并在失败时清理。
+- **明文 http endpoint**：`looksLikeEndpoint` 只允许 `https://` 或本机 http（`localhost` / `127.*` / `::1`），避免 key 走明文 HTTP 发出去。
+- **`/env set` 危险变量名**：`NODE_OPTIONS` / `PATH` / `LD_*` / `DYLD_*` / `BASH_ENV` 等会影响宿主派生子进程的变量一律拒绝注入。
+- 分段回复只在最后一段附带审批键盘（不再每段重复挂同一份按钮）。
+- gateway 的 `connected` / `message` / `interaction` 回调统一捕获异常，不再冒成未捕获错误。
+- allowlist 校验提到消息日志之前（被拦截的陌生人消息不再落盘）；`summarizeTool` 对循环引用不抛错；`decodeButtonData` 校验 seq 与序号；`compareVersions` 预发布号数字段按数值比较；附件清理 `maxFiles: 0` 视为不限制；`queue.list()` 返回副本；`/usage rate` 参数去换行。
+
+### Tests
+
+- 新增回归测试：JSON Bearer 打码与幂等、`redactDeep` 深嵌套 / 共享引用、`/env` 危险变量拒绝、损坏配置拒绝写入、明文 http endpoint 判定、取消宽限期 fail closed、附件 `maxFiles=0`、预发布版本比较。
+
 ## [2.10.0] - 2026-12-29
 
 ### Added

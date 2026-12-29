@@ -15,9 +15,9 @@
 const PEM_BLOCK =
   /-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----[\s\S]*?-----END [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----/g;
 
-/** `Authorization: Bearer xxx` / `QQBot xxx` / `"Bearer xxx"` / `Bot xxx` / `Token xxx` */
+/** `Authorization: Bearer xxx` / `"Authorization": "Bearer xxx"` / `QQBot xxx` / `Bot xxx` */
 const AUTH_HEADER =
-  /\b(authorization\s*[:=]\s*)(["']?)(?:(?:bearer|basic|token|qqbot|bot|digest)\s+)?(?!\*\*\*)[^\s"',;]{3,}/gi;
+  /\b(authorization["']?\s*[:=]\s*["']?)(?:(?:bearer|basic|token|qqbot|bot|digest)\s+)?(?!\*\*\*)[^\s"',;]{3,}/gi;
 
 /** URL 里的 user:password@host */
 const URL_USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/:@]+:[^\s/@]+@/gi;
@@ -55,9 +55,13 @@ const SENSITIVE_KEYS = [
   'token',
 ].join('|');
 
-/** `key=value` / `"key": "value"` / `key: value`（值两侧的引号一并吃掉） */
+/**
+ * `key=value` / `"key": "value"` / `key: value`（值两侧的引号一并吃掉）。
+ * 值允许带一个 scheme 前缀（`Bearer xxx`）：否则 JSON 里的 `"apiKey": "Bearer xxx"`
+ * 只会打码 `Bearer`，真正的 token 留在后面。
+ */
 const KEY_VALUE = new RegExp(
-  `((?<![A-Za-z0-9])(?:${SENSITIVE_KEYS})(?:["']?\\s*[:=]\\s*["']?))(?!\\*\\*\\*)[^\\s"',;&]{3,}`,
+  `((?<![A-Za-z0-9])(?:${SENSITIVE_KEYS})(?:["']?\\s*[:=]\\s*["']?))(?!\\*\\*\\*)(?:(?:bearer|basic|token|qqbot|bot|digest)\\s+)?[^\\s"',;&]{3,}`,
   'gi',
 );
 
@@ -105,7 +109,7 @@ export function redactSecrets(input: string): string {
   if (!input) return input;
   let out = input;
   out = out.replace(PEM_BLOCK, '<已隐藏的私钥/证书>');
-  out = out.replace(AUTH_HEADER, '$1$2***');
+  out = out.replace(AUTH_HEADER, '$1***');
   out = out.replace(URL_USERINFO, '$1***:***@');
   out = out.replace(KEY_VALUE, '$1***');
   out = out.replace(FLAG_VALUE, '$1***');
@@ -129,20 +133,27 @@ export function redactDeep<T>(value: T, depth = 0): T {
   return redactDeepInner(value, depth, new WeakSet<object>()) as T;
 }
 
+/** 超过这个深度不再下钻（防病态嵌套），但字符串仍按原样脱敏、对象整体打码 */
+const MAX_REDACT_DEPTH = 20;
+
 function redactDeepInner(value: unknown, depth: number, seen: WeakSet<object>): unknown {
-  if (depth > 6 || value == null) return value;
+  if (value == null) return value;
   if (typeof value === 'string') return redactSecrets(value);
+  if (typeof value !== 'object') return value;
+  if (depth > MAX_REDACT_DEPTH) return '***';
   if (Array.isArray(value)) return value.map((item) => redactDeepInner(item, depth + 1, seen));
-  if (typeof value === 'object') {
-    if (seen.has(value)) return '[Circular]';
-    seen.add(value);
+  if (seen.has(value)) return '[Circular]';
+  // 按「当前路径」去重：同一对象被共享引用两次（DAG）不该被误判成循环引用
+  seen.add(value);
+  try {
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
       out[key] = isSensitiveKey(key) ? '***' : redactDeepInner(item, depth + 1, seen);
     }
     return out;
+  } finally {
+    seen.delete(value);
   }
-  return value;
 }
 
 /** 单行化 + 脱敏 + 截断（用于 QQ 消息里的参数摘要） */

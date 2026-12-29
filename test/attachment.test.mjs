@@ -273,6 +273,16 @@ test("清理：目录不存在时安静返回", async () => {
   assert.equal(result.removed, 0);
 });
 
+test("清理：maxFiles=0 表示不限制数量（仅清过期）", async () => {
+  const dir = dirOf("sweep-unlimited");
+  const day = path.join(dir, "2099-01-01");
+  fs.mkdirSync(day, { recursive: true });
+  for (let i = 0; i < 5; i += 1) fs.writeFileSync(path.join(day, `g${i}.png`), "x");
+  const result = await sweepAttachmentDir(dir, { retentionHours: 24, maxFiles: 0 });
+  assert.equal(result.removed, 0);
+  assert.equal(fs.readdirSync(day).length, 5);
+});
+
 // ---------------------------------------------------------------------------
 
 let failedCount = 0;

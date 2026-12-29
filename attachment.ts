@@ -498,7 +498,9 @@ export async function sweepAttachmentDir(
 ): Promise<{ removed: number }> {
   const retentionMs =
     Math.max(0, Number(opts.retentionHours ?? DEFAULT_ATTACHMENT_RETENTION_HOURS)) * 60 * 60 * 1000;
-  const maxFiles = Math.max(1, Number(opts.maxFiles ?? DEFAULT_ATTACHMENT_MAX_FILES));
+  const maxFilesRaw = Math.floor(Number(opts.maxFiles ?? DEFAULT_ATTACHMENT_MAX_FILES));
+  // 0 = 不限制（与 retentionHours=0「保留永久」一致）；非法值退回默认上限
+  const maxFiles = Number.isFinite(maxFilesRaw) && maxFilesRaw >= 0 ? maxFilesRaw : DEFAULT_ATTACHMENT_MAX_FILES;
   const now = Date.now();
   let removed = 0;
   const kept: { path: string; mtimeMs: number }[] = [];
@@ -550,7 +552,7 @@ export async function sweepAttachmentDir(
     }
   }
 
-  if (kept.length > maxFiles) {
+  if (maxFiles > 0 && kept.length > maxFiles) {
     kept.sort((a, b) => a.mtimeMs - b.mtimeMs);
     for (const item of kept.slice(0, kept.length - maxFiles)) {
       try {

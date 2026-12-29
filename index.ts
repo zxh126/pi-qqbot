@@ -33,10 +33,12 @@ import {
 } from "./qq/upload";
 import { log, configureLog } from "./logger";
 import {
+  ENV_BLOCKED_REASON,
   ENV_USAGE,
   formatEnvListReply,
   formatEnvSetReply,
   formatEnvUnsetReply,
+  isBlockedEnvName,
   parseEnvCommand,
   setLocalEnv,
   unsetLocalEnv,
@@ -126,6 +128,11 @@ interface State {
   approver: Approver;
   gateway: QQGateway | null;
   currentOpenid: string | null;
+  /**
+   * 本轮 run 的来源用户（QQ run 才有值）：与 currentOpenid 不同，它在 /cancel 之后
+   * 仍保留到 run 真正收尾，用来给审批门禁判定「这是不是一个 QQ run」。
+   */
+  runOpenid: string | null;
   replyBuffer: ReplyBuffer;
   releaseLock: (() => Promise<void>) | null;
   stopRetry: (() => void) | null;
@@ -204,6 +211,7 @@ export function createInitialState(): State {
     approver: new Approver(APPROVAL_TIMEOUT_MS),
     gateway: null,
     currentOpenid: null,
+    runOpenid: null,
     replyBuffer: new ReplyBuffer(),
     releaseLock: null,
     stopRetry: null,
@@ -415,6 +423,7 @@ export default function (
     if (text && !cancelled) state.billing = null;
     const openid = state.currentOpenid;
     state.currentOpenid = null;
+    state.runOpenid = null;
     state.busy = false;
     state.ctx = null;
     state.cancelled = false;
@@ -466,11 +475,18 @@ export default function (
 
   // ---- 事件：tool_call 审批 ----
   pi.on("tool_call", async (event) => {
-    const openid = state.currentOpenid;
-    if (!openid || !state.api || !state.cfg) return; // 无 QQ 上下文，放行
+    // currentOpenid 在 /cancel 后立刻清空（不再往 QQ 发半截回复），但 run 收尾前
+    // 仍可能有 tool call 冒出来：审批门禁必须继续认它是 QQ run，否则会静默放行。
+    const openid = state.currentOpenid ?? state.runOpenid;
+    if (!openid) return; // 无 QQ 上下文（本机 TUI run），放行
     const ev = event as any;
     const toolName: string = ev.toolName ?? "tool";
     const cfg = state.cfg;
+    if (!cfg || !state.api) {
+      // QQ run 中审批通道不可用（未接入 / 失锁）：fail closed，宁可拒绝也不静默放行
+      log("[approve] QQ run 中审批通道不可用，拒绝工具调用:", toolName);
+      return { block: true, reason: "QQ 审批通道不可用（未接入或已失锁），已拒绝" };
+    }
 
     // 判断是否需要审批：配置的 tools 列表 + destructiveHint 兜底 + 外发文件（files.forceApproval 开启时）
     const allTools = (pi.getAllTools() ?? []) as any[];
@@ -562,6 +578,7 @@ export default function (
     state.busy = false;
     state.dispatching = false;
     state.currentOpenid = null;
+    state.runOpenid = null;
     state.ctx = null;
     state.cancelled = false;
     state.cancelledBy = null;
@@ -911,6 +928,7 @@ export default function (
       state.gatewayConnected = false;
       state.claimNote = null;
       state.currentOpenid = null;
+      state.runOpenid = null;
       state.busy = false;
       state.dispatching = false;
       updateQqStatus(state);
@@ -956,6 +974,7 @@ export default function (
     state.busy = false;
     state.dispatching = false;
     state.currentOpenid = null;
+    state.runOpenid = null;
     state.ctx = null;
     state.cancelled = false;
     state.cancelledBy = null;
@@ -1190,6 +1209,7 @@ function armCancelWatchdog(pi: ExtensionAPI, state: State, delayMs = CANCEL_SETT
     state.busy = false;
     state.ctx = null;
     state.currentOpenid = null;
+    state.runOpenid = null;
     state.replyBuffer.reset();
     state.runEpoch += 1;
     drainQueue(pi, state);
@@ -1209,6 +1229,7 @@ function startJob(pi: ExtensionAPI, state: State, job: QueuedJob) {
     return;
   }
   state.currentOpenid = job.openid;
+  state.runOpenid = job.openid;
   state.lastOpenid = job.openid;
   state.pickerOwner = job.openid;
   state.bridgeReply = (text: string, keyboard?: InlineKeyboard) => {
@@ -1266,6 +1287,7 @@ function onDispatchError(pi: ExtensionAPI, state: State, job: QueuedJob, error: 
   }
   state.busy = false;
   state.currentOpenid = null;
+  state.runOpenid = null;
   job.attempts += 1;
   const stale = isStaleRuntimeError(error);
   if (!stale && job.attempts < MAX_DISPATCH_ATTEMPTS) {
@@ -1618,6 +1640,10 @@ export async function handleEnvCommand(
     await replyTo(api, state, openid, formatEnvUnsetReply(cmd.name, existed));
     return;
   }
+  if (isBlockedEnvName(cmd.name)) {
+    await replyTo(api, state, openid, ENV_BLOCKED_REASON(cmd.name));
+    return;
+  }
   setLocalEnv(cmd.name, cmd.value);
   await replyTo(api, state, openid, formatEnvSetReply(cmd.name, cmd.value));
 }
@@ -1652,6 +1678,11 @@ async function handleMessageInner(
     log("[msg] 实例已销毁（会话已替换），忽略消息 openid=", msg.openid);
     return;
   }
+  // 白名单校验放在最前面：被拦截的陌生人连消息原文都不能落盘
+  if (cfg.allowlist.length > 0 && !cfg.allowlist.includes(msg.openid)) {
+    log("[msg] 被 allowlist 拦截 openid=", msg.openid);
+    return;
+  }
   try {
     const envCmd = (msg.attachments?.length ?? 0) === 0 ? parseEnvCommand(msg.content) : null;
     if (envCmd) {
@@ -1665,10 +1696,6 @@ async function handleMessageInner(
       );
     } else {
       log("[msg] 收到消息 openid=", msg.openid, "content=", msg.content.slice(0, 100));
-    }
-    if (cfg.allowlist.length > 0 && !cfg.allowlist.includes(msg.openid)) {
-      log("[msg] 被 allowlist 拦截");
-      return;
     }
     state.passiveRefs.set(msg.openid, { msgId: msg.msgId, receivedAt: Date.now() });
     if (envCmd) {
@@ -2093,10 +2120,20 @@ async function replyTo(
   const fmt = format === "auto" ? replyFormat(state) : format;
   const ref = state.passiveRefs.get(openid);
   let delivered = true;
-  for (const chunk of splitText(text)) {
+  const chunks = splitText(text);
+  for (let index = 0; index < chunks.length; index += 1) {
+    const chunk = chunks[index];
+    // 键盘只挂在最后一条：分段消息每段挂一份会出现重复按钮 / 重复审批卡片
+    const chunkKeyboard = index === chunks.length - 1 ? keyboard : undefined;
     const usePassive = !!ref && Date.now() - ref.receivedAt < PASSIVE_WINDOW_MS;
     try {
-      await api.sendC2C(openid, chunk, usePassive ? { msgId: ref.msgId, format: fmt, keyboard } : { format: fmt, keyboard });
+      await api.sendC2C(
+        openid,
+        chunk,
+        usePassive
+          ? { msgId: ref.msgId, format: fmt, keyboard: chunkKeyboard }
+          : { format: fmt, keyboard: chunkKeyboard },
+      );
       log("[reply] 已发送 (passive=", usePassive, ", format=", fmt, "):", chunk.slice(0, 50));
     } catch (e) {
       delivered = false;
@@ -2419,6 +2456,13 @@ function summarizeTool(event: any): string {
   const input = event.input ?? {};
   // 审批提示会发到 QQ：先脱敏再截断
   const clip = (value: unknown) => redactSecrets(String(value ?? "")).slice(0, 200);
+  const clipJson = (value: unknown) => {
+    try {
+      return clip(JSON.stringify(value));
+    } catch {
+      return clip(String(value));
+    }
+  };
   switch (event.toolName) {
     case "bash":
     case "powershell":
@@ -2432,6 +2476,6 @@ function summarizeTool(event: any): string {
     case "qq_send_file":
       return `发送文件到 QQ: ${clip(input.path)}${input.name ? `（显示名 ${clip(input.name)}）` : ""}`;
     default:
-      return `${event.toolName}: ${clip(JSON.stringify(input))}`;
+      return `${event.toolName}: ${clipJson(input)}`;
   }
 }

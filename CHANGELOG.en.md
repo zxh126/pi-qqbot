@@ -5,6 +5,27 @@ and versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
 > Chinese changelog: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)
 
+## [2.10.1] - 2026-12-29
+
+### Changed
+
+- Moved the primary repository to GitHub (https://github.com/zxh126/pi-qqbot); the original Gitee repository (https://gitee.com/zxh126/pi-qqbot) is kept as a backup mirror. README, `docs/README.zh-CN.md`, `AGENTS.md` and `package.json` (`repository` / `homepage` / `bugs`) were updated accordingly.
+
+### Fixed
+
+- **Redaction gaps**: JSON-quoted `"Authorization": "Bearer …"` / `"apiKey": "Bearer …"` previously masked only `Bearer`, leaving the token in logs and QQ replies; the whole value is masked now and re-running the redactor is idempotent. `redactDeep` keeps redacting beyond depth 6 and no longer reports shared (non-circular) references as `[Circular]`.
+- **Approval fail-open**: between `/cancel` clearing `currentOpenid` and the run actually settling, newly emitted tool calls were treated as a local run and skipped approval. Added `runOpenid`; QQ runs are gated for their whole lifetime and fail closed when the approval channel is unavailable.
+- **Config overwritten and wiped**: when `auth.json` / `models.json` fail to parse the writer no longer merges into `{}` (which erased every other provider's key) — it refuses the write and returns an error. Atomic-write temp files get a random suffix and are cleaned up on failure.
+- **Plaintext http endpoints**: `looksLikeEndpoint` now accepts `https://` or local http (`localhost` / `127.*` / `::1`) only, so keys are never sent over cleartext HTTP.
+- **Dangerous `/env` names**: `NODE_OPTIONS` / `PATH` / `LD_*` / `DYLD_*` / `BASH_ENV` and similar variables that affect child processes spawned by the host are rejected.
+- Multi-chunk replies attach the approval keyboard to the last chunk only (no duplicated buttons).
+- Gateway `connected` / `message` / `interaction` callbacks are wrapped in try/catch and no longer surface as uncaught errors.
+- Allowlist check moved ahead of message logging; `summarizeTool` no longer throws on circular input; `decodeButtonData` validates seq and index; `compareVersions` compares numeric prerelease segments numerically; attachment cleanup treats `maxFiles: 0` as unlimited; `queue.list()` returns a copy; `/usage rate` strips newlines from its argument.
+
+### Tests
+
+- Added regression tests: JSON Bearer redaction and idempotency, `redactDeep` deep nesting / shared references, `/env` blocked variables, refusing to write corrupt config files, plaintext http endpoint detection, fail-closed during the cancel grace window, attachment `maxFiles=0`, and prerelease version comparison.
+
 ## [2.10.0] - 2026-12-29
 
 ### Added

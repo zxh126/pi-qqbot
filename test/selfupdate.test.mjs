@@ -172,6 +172,12 @@ test("TAKEOVER 注册了 update 且需要空闲", () => {
 
 // ---------------------------------------------------------------------------
 
+test("compareVersions：prerelease 数字段按数值比较（beta.10 > beta.9）", () => {
+	assert.ok(m.compareVersions("2.4.0-beta.10", "2.4.0-beta.9") > 0);
+	assert.ok(m.compareVersions("2.4.0-beta.9", "2.4.0-beta.10") < 0);
+	assert.ok(m.compareVersions("2.4.0-beta.2", "2.4.0-beta") > 0);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
 	try {

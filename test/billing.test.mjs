@@ -409,6 +409,32 @@ test("文件不存在时也能建（auth.json 从 {} 起）", async () => {
 	}
 });
 
+test("looksLikeEndpoint：https 任意，明文 http 只允许本机", () => {
+	assert.equal(m.looksLikeEndpoint("https://api.x.com/v1"), true);
+	assert.equal(m.looksLikeEndpoint("http://api.x.com/v1"), false, "公网明文 http 会把 key 暴露在路上");
+	assert.equal(m.looksLikeEndpoint("http://localhost:11434/v1"), true);
+	assert.equal(m.looksLikeEndpoint("http://127.0.0.1:8080/v1"), true);
+	assert.equal(m.looksLikeEndpoint("http://evil.example.com/v1"), false);
+});
+
+test("损坏的 auth.json：拒绝写入，不抹掉其它 provider", async () => {
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qqbot-billing-"));
+	process.env.PI_CODING_AGENT_DIR = dir;
+	try {
+		const file = path.join(dir, "auth.json");
+		const broken = '{ "glm": { "type": "api_key", "key": "sk-old",' + "\n";
+		fs.writeFileSync(file, broken, { encoding: "utf8", mode: 0o600 });
+		const result = await m.updateProviderKey("glm", "sk-new0123456789abcd");
+		assert.equal(result.ok, false);
+		assert.match(String(result.error), /解析失败/);
+		assert.equal(fs.readFileSync(file, "utf8"), broken);
+	} finally {
+		process.env.PI_CODING_AGENT_DIR = previous;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 // ---------------------------------------------------------------------------
 
 let failed = 0;

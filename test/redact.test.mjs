@@ -150,6 +150,31 @@ test("出口·审批提示：发给 QQ 的摘要不含凭据", async () => {
 	await pending;
 });
 
+test("JSON 引号形式（含 Bearer 前缀）也完整打码，且幂等", () => {
+	for (const [input, secret] of [
+		['{"Authorization": "Bearer abc123def456"}', "abc123def456"],
+		['{"headers":{"authorization":"Bearer 1234567890"}}', "1234567890"],
+		['{"apiKey": "Bearer shortkey"}', "shortkey"],
+	]) {
+		const out = redactSecrets(input);
+		assert.ok(!out.includes(secret), `泄露了 ${secret}: ${out}`);
+		assert.equal(redactSecrets(out), out, `不幂等: ${out}`);
+	}
+});
+
+test("redactDeep：超过深度仍脱敏、共享引用不误判成循环引用", () => {
+	let nested = { note: "password=deepsecret123" };
+	for (let i = 0; i < 8; i += 1) nested = { next: nested };
+	const deepOut = JSON.stringify(redactDeep(nested));
+	assert.ok(!deepOut.includes("deepsecret123"), `深层嵌套泄露: ${deepOut}`);
+
+	const shared = { note: "token=sharedsecret123" };
+	const dag = redactDeep({ x: shared, y: shared });
+	assert.ok(!JSON.stringify(dag).includes("sharedsecret123"));
+	assert.notEqual(dag.y, "[Circular]");
+	assert.equal(dag.y.note, dag.x.note);
+});
+
 // ---------------------------------------------------------------------------
 // 5. 出口：日志落盘
 // ---------------------------------------------------------------------------
@@ -165,6 +190,37 @@ test("出口·日志：落盘内容被打码", () => {
 	assert.ok(!line.includes("zzz111222333"), `日志泄露 access_token: ${line}`);
 	assert.ok(!line.includes("abc123def"), `日志泄露 password: ${line}`);
 	assert.ok(!line.includes("sk-proj-abcdefghijklmnop1234"), `日志泄露 sk-: ${line}`);
+});
+
+test("取消宽限期（currentOpenid 已清空）仍按 QQ run 走审批；通道不可用则 fail closed", async () => {
+	const handlers = new Map();
+	const fakePi = {
+		on(name, handler) {
+			if (!handlers.has(name)) handlers.set(name, []);
+			handlers.get(name).push(handler);
+			return () => {};
+		},
+		registerCommand() {},
+		registerTool() {},
+		sendUserMessage: async () => {},
+		getAllTools: () => [],
+	};
+	const state = mod.createInitialState();
+	state.cfg = {
+		allowlist: [],
+		approve: { tools: ["bash"], remember: false },
+		commands: { passthrough: true, allowReload: false, allowQuit: false, allowSession: true },
+		queue: { max: 10, ack: true },
+		progress: { enabled: false, intervalMs: 15000 },
+	};
+	state.api = null; // 审批通道不可用（未接入/失锁）
+	state.currentOpenid = null; // /cancel 后已清空
+	state.runOpenid = "u1"; // 但 run 还在收尾
+	mod.default(fakePi, { state });
+
+	const result = await handlers.get("tool_call")[0]({ toolName: "bash", input: { command: "rm -rf /" } });
+	assert.equal(result?.block, true, "QQ run 中通道不可用必须拒绝而不是静默放行");
+	assert.match(String(result?.reason ?? ""), /审批/);
 });
 
 // ---------------------------------------------------------------------------

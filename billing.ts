@@ -318,7 +318,13 @@ export function looksLikeSecret(value: string, options: { bare?: boolean } = {})
 }
 
 export function looksLikeEndpoint(value: string): boolean {
-	return /^https?:\/\/[^\s/]+/i.test(String(value ?? "").trim());
+	const text = String(value ?? "").trim();
+	if (/^https:\/\/[^\s/]+/i.test(text)) return true;
+	// 明文 http 只允许本机服务（ollama 之类）：key 会以 Bearer 形式发出去，公网必须走 https
+	const httpMatch = /^http:\/\/([^\s/:]+)/i.exec(text);
+	if (!httpMatch) return false;
+	const host = httpMatch[1]!.toLowerCase().replace(/^\[|\]$/g, "");
+	return host === "localhost" || host === "::1" || host === "0.0.0.0" || host.startsWith("127.");
 }
 
 /** `sk-abcd1234…` → 只留头尾，给回执与日志用 */
@@ -476,22 +482,44 @@ export function agentDir(): string {
 export const authFilePath = () => path.join(agentDir(), "auth.json");
 export const modelsFilePath = () => path.join(agentDir(), "models.json");
 
+/**
+ * 读 JSON：文件不存在（ENOENT）→ {}；存在但解析失败 → 抛错。
+ * 绝不能把「解析失败」当成 {} 去合并写回，否则会把其它 provider 的配置整个抹掉。
+ */
 function readJson(file: string): any {
+	let text: string;
 	try {
-		const text = fs.readFileSync(file, "utf8");
-		if (!text.trim()) return {};
+		text = fs.readFileSync(file, "utf8");
+	} catch (error: any) {
+		if (error?.code === "ENOENT") return {};
+		throw error;
+	}
+	if (!text.trim()) return {};
+	try {
 		return JSON.parse(text.replace(/^\uFEFF/, ""));
-	} catch {
-		return {};
+	} catch (error: any) {
+		throw new Error(
+			`${path.basename(file)} 解析失败（${String(error?.message ?? error).slice(0, 80)}），拒绝写入以免覆盖其它配置`,
+		);
 	}
 }
 
 /** 原子写：同目录临时文件 + rename，避免 pi 读到半个文件 */
 function writeJsonAtomic(file: string, data: unknown): void {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
-	const tmp = `${file}.${process.pid}.tmp`;
-	fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-	fs.renameSync(tmp, file);
+	// 加随机后缀：锁降级路径下同进程并发写不能用同一个 tmp 名
+	const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
+	try {
+		fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+		fs.renameSync(tmp, file);
+	} catch (error) {
+		try {
+			fs.rmSync(tmp, { force: true });
+		} catch {
+			/* ignore */
+		}
+		throw error;
+	}
 }
 
 /** 与 pi 同款锁（realpath:false），拿不到锁就退化成「原子写」，不让换 key 卡死 */
@@ -573,7 +601,11 @@ export async function upsertEndpointProvider(input: EndpointProviderInput): Prom
 
 /** models.json 里已经存在的 provider id（用于生成不撞名的 id） */
 export function existingProviderIds(): string[] {
-	const data = readJson(modelsFilePath());
-	const providers = data?.providers;
-	return providers && typeof providers === "object" ? Object.keys(providers) : [];
+	try {
+		const data = readJson(modelsFilePath());
+		const providers = data?.providers;
+		return providers && typeof providers === "object" ? Object.keys(providers) : [];
+	} catch {
+		return [];
+	}
 }
