@@ -72,9 +72,10 @@ process.exit(0);
 	"utf8",
 );
 
-const cwdA = path.join(tmpHome, "repo-A");
-const cwdB = path.join(tmpHome, "repo-B");
-for (const dir of [cwdA, cwdB]) fs.mkdirSync(dir, { recursive: true });
+for (const dir of ["repo-A", "repo-B"]) fs.mkdirSync(path.join(tmpHome, dir), { recursive: true });
+// macOS 的 os.tmpdir() 在 /var 下，实际路径是 /private/var；子进程 process.cwd() 返回真实路径
+const cwdA = fs.realpathSync(path.join(tmpHome, "repo-A"));
+const cwdB = fs.realpathSync(path.join(tmpHome, "repo-B"));
 
 /** 起一个真子进程去抢锁，返回它的输出 */
 function runWorker(payload, cwd = cwdA) {
